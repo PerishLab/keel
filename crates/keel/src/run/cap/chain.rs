@@ -34,7 +34,7 @@ pub(crate) fn descend(anchor: &str, pred: &str, who: Who, chain: &[Hop]) -> bool
 impl Mark<'_> {
     pub(crate) fn suits(&self, unit: &str, pred: &str, who: Who) -> bool {
         let text = match who {
-            Who::Op(id) => pred.replace("\"@me\"", &format!("\"{id}\"")),
+            Who::Operator(id) => pred.replace("\"@me\"", &format!("\"{id}\"")),
             _ if pred.contains("\"@me\"") => return false,
             _ => pred.to_string(),
         };

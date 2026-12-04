@@ -175,6 +175,7 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+mod cast;
 mod closure;
 mod edit;
 mod end;
@@ -182,7 +183,6 @@ mod etch;
 mod glean;
 mod link;
 mod make;
-mod util;
 
 #[cfg(test)]
 mod check;

@@ -11,7 +11,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::*;
 
-type Pair = (u64, Option<u64>, bool);
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Joined {
+    left: u64,
+    right: Option<u64>,
+    present: bool,
+}
 
 fn model(kind: Kind) -> Table {
     table()
@@ -54,7 +59,7 @@ fn query() -> join::Query {
     join::Query::new(left, right)
 }
 
-async fn read(store: &Store<Sqlite>, query: &join::Query) -> (Vec<Pair>, join::Stats) {
+async fn read(store: &Store<Sqlite>, query: &join::Query) -> (Vec<Joined>, join::Stats) {
     let mut pairs = Vec::new();
     let stats = store
         .join(query, &mut |batch| {
@@ -75,15 +80,15 @@ async fn read(store: &Store<Sqlite>, query: &join::Query) -> (Vec<Pair>, join::S
             for row in 0..batch.left.num_rows() {
                 let present = batch.present.value(row);
                 assert_eq!(present, !right.is_null(row));
-                pairs.push((
-                    left.value(row),
-                    if present {
+                pairs.push(Joined {
+                    left: left.value(row),
+                    right: if present {
                         Some(right.value(row))
                     } else {
                         None
                     },
                     present,
-                ));
+                });
             }
             Ok(())
         })

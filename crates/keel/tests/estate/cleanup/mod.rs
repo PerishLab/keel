@@ -5,7 +5,7 @@ use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::config::{Estate, Retain};
 use keel::ddl::Grain;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{bind, life};
 
 struct Fail<W> {
@@ -17,15 +17,15 @@ impl<W: Wire> Wire for Fail<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 
@@ -63,8 +63,8 @@ async fn expired() {
     wire.run(
         "UPDATE \"@generation\" SET created = 1, retired = ?1 WHERE state = ?2",
         &[
-            Val::Int(life::tick() - 30 * 24 * 60 * 60),
-            Val::Text("cleanup".into()),
+            Scalar::Int(life::tick() - 30 * 24 * 60 * 60),
+            Scalar::Text("cleanup".into()),
         ],
     )
     .await
@@ -85,7 +85,7 @@ async fn expired() {
     let rows = wire
         .rows(
             "SELECT id FROM \"@generation\" WHERE state = ?1",
-            &[Val::Text("cleanup".into())],
+            &[Scalar::Text("cleanup".into())],
         )
         .await
         .expect("generations");
@@ -182,7 +182,7 @@ async fn rollback() {
     let rows = wire
         .rows(
             "SELECT id FROM \"@generation\" WHERE id = 1 AND state = ?1",
-            &[Val::Text("cleanup".into())],
+            &[Scalar::Text("cleanup".into())],
         )
         .await
         .expect("catalog");

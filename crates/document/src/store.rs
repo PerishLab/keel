@@ -1,7 +1,7 @@
 use crate::carrier::{Binding, Carrier, nonce};
 use crate::manifest::{DOCUMENT, ROOT};
 use crate::{Error, Model, View};
-use keel::{Core, Op, Wire, form};
+use keel::{Cmp, Core, Wire, form};
 use radicula_document::Document;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -72,8 +72,8 @@ impl<W: Wire> Store<W> {
             model.extends(&binding.model)?;
         }
         let tree = form(ROOT)
-            .when("id", Op::Eq, &binding.root.to_string())
-            .when("nonce", Op::Eq, &binding.nonce);
+            .when("id", Cmp::Eq, &binding.root.to_string())
+            .when("nonce", Cmp::Eq, &binding.nonce);
         if core.one(&tree).await?.is_none() {
             return Err(Error::Foreign(
                 "native root is absent or belongs to another estate".into(),
@@ -98,7 +98,7 @@ impl<W: Wire> Store<W> {
 
     async fn inspect(&self, model: &Model) -> Result<BTreeSet<String>, Error> {
         let mut keep = BTreeSet::new();
-        let tree = form(DOCUMENT).when("store", Op::Eq, &self.binding.root.to_string());
+        let tree = form(DOCUMENT).when("store", Cmp::Eq, &self.binding.root.to_string());
         let pack = self.core.ask(&tree).await?;
         for row in pack.rows() {
             let collection = row.text("collection").ok_or(Error::Syntax)?;

@@ -1,13 +1,13 @@
 use crate::adapt::Error;
 use crate::config::Cleanup;
 use crate::model::manifest::Manifest;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::collections::BTreeMap;
 
 mod derivative;
 mod hook;
 
-pub use hook::{Gone, Hook, Purge};
+pub use hook::{Cull, Gone, Hook};
 
 pub(super) async fn run<W: Wire>(
     policy: &Cleanup,
@@ -32,7 +32,7 @@ async fn sweep<W: Wire>(policy: &Cleanup, active: &Manifest, wire: &mut W) -> Re
     let rows = wire
         .rows(
             "SELECT id, retired FROM \"@generation\" WHERE state = ?1 ORDER BY id",
-            &[Val::Text("cleanup".into())],
+            &[Scalar::Text("cleanup".into())],
         )
         .await?;
     let now = crate::life::tick();
@@ -75,7 +75,7 @@ async fn sweep<W: Wire>(policy: &Cleanup, active: &Manifest, wire: &mut W) -> Re
         let removed = wire
             .run(
                 "DELETE FROM \"@generation\" WHERE id = ?1 AND state = ?2",
-                &[Val::Int(generation), Val::Text("cleanup".into())],
+                &[Scalar::Int(generation), Scalar::Text("cleanup".into())],
             )
             .await?;
         if removed != 1 {
@@ -89,7 +89,7 @@ async fn sweep<W: Wire>(policy: &Cleanup, active: &Manifest, wire: &mut W) -> Re
     let changed = wire
         .run(
             "UPDATE \"@estate\" SET shape = ?1 WHERE id = 1",
-            &[Val::Text(shape)],
+            &[Scalar::Text(shape)],
         )
         .await?;
     if changed != 1 {
@@ -108,10 +108,10 @@ async fn save<W: Wire>(
         wire.run(
             "INSERT INTO \"@derivative\" (generation, path, key, created) VALUES (?1, ?2, ?3, ?4)",
             &[
-                Val::Int(generation),
-                Val::Text(atom.path().into()),
-                Val::Int(atom.key()),
-                Val::Int(created),
+                Scalar::Int(generation),
+                Scalar::Text(atom.path().into()),
+                Scalar::Int(atom.key()),
+                Scalar::Int(created),
             ],
         )
         .await?;
@@ -143,7 +143,7 @@ pub(crate) async fn deliver<H: Hook, W: Wire>(
             .push(Gone::new(row[1].text(), row[2].int()));
     }
     for (generation, gone) in pending {
-        let event = Purge::new(generation, gone);
+        let event = Cull::new(generation, gone);
         if let Err(note) = hook.purge(event.clone()).await {
             eprintln!("keel: derivative hook: {note}");
             continue;
@@ -151,7 +151,7 @@ pub(crate) async fn deliver<H: Hook, W: Wire>(
         let removed = wire
             .run(
                 "DELETE FROM \"@derivative\" WHERE generation = ?1",
-                &[Val::Int(generation)],
+                &[Scalar::Int(generation)],
             )
             .await?;
         if removed != event.gone().len() as u64 {

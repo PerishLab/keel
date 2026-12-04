@@ -4,7 +4,7 @@ use keel::ddl::Grain;
 use keel::estate::Fault;
 use keel::graph::Graph;
 use keel::spec::Spec;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{atom, bind, bond};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,18 +36,18 @@ impl<W: Wire> Wire for Old<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         if sql == LOCK {
             return Err(Error::Adapt("no in-place step".into()));
         }
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 
@@ -74,15 +74,15 @@ impl<W: Wire> Wire for Refuse<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 
@@ -162,7 +162,7 @@ impl Spot {
             .collect()
     }
 
-    pub async fn held(&self) -> Vec<Vec<Val>> {
+    pub async fn held(&self) -> Vec<Vec<Scalar>> {
         let mut wire = self.wire().await;
         let mut out = wire
             .rows("SELECT active, shape FROM \"@estate\"", &[])
@@ -181,7 +181,7 @@ impl Spot {
             .await
             .rows(
                 &format!("EXPLAIN QUERY PLAN {sql}"),
-                &[Val::Int(1), Val::Int(0)],
+                &[Scalar::Int(1), Scalar::Int(0)],
             )
             .await
             .expect("plan")

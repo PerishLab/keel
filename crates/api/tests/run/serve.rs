@@ -75,7 +75,7 @@ async fn reopened() {
 
 #[tokio::test]
 async fn collection() {
-    use keel::wire::{Val, Wire};
+    use keel::wire::{Scalar, Wire};
     use std::time::Duration;
     let site = Site::new();
     let token = site.sealed().await;
@@ -101,7 +101,7 @@ async fn collection() {
                 .rows("SELECT COUNT(*) FROM course", &[])
                 .await
                 .expect("inspect");
-            if rows[0][0] == Val::Int(0) {
+            if rows[0][0] == Scalar::Int(0) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

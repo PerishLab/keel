@@ -2,7 +2,7 @@ use super::*;
 use crate::adapt::Error;
 use crate::ddl;
 use crate::plan::Unit;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 impl<'a, W: Wire> Work<'a, W> {
     pub(crate) async fn pulse(
@@ -25,12 +25,12 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::UPDATED
         );
         let args = [
-            Val::Int(pulse),
-            Val::Text(verb.into()),
-            Val::Text(unit.into()),
-            Val::Text(who.into()),
-            Val::Int(key),
-            Val::Int(tick),
+            Scalar::Int(pulse),
+            Scalar::Text(verb.into()),
+            Scalar::Text(unit.into()),
+            Scalar::Text(who.into()),
+            Scalar::Int(key),
+            Scalar::Int(tick),
         ];
         self.wire.run(&text, &args).await?;
         self.trim(seat).await
@@ -45,7 +45,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::seat(seat)
         );
         self.wire
-            .run(&text, &[Val::Int(crate::cap::WINDOW as i64)])
+            .run(&text, &[Scalar::Int(crate::cap::WINDOW as i64)])
             .await?;
         Ok(())
     }
@@ -58,7 +58,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::KEY,
             ddl::EXPIRES
         );
-        Ok(!self.wire.rows(&text, &[Val::Int(key)]).await?.is_empty())
+        Ok(!self.wire.rows(&text, &[Scalar::Int(key)]).await?.is_empty())
     }
 
     pub(crate) async fn set(
@@ -82,7 +82,7 @@ impl<'a, W: Wire> Work<'a, W> {
         self.solid(unit, fields, Some((key, &base))).await?;
         let tick = now();
         let mut text = format!("UPDATE {} SET ", ddl::seat(unit));
-        let mut vals: Vec<Val> = Vec::new();
+        let mut vals: Vec<Scalar> = Vec::new();
         for (i, (col, val)) in fields.iter().enumerate() {
             if i > 0 {
                 text.push_str(", ");
@@ -104,14 +104,14 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::EXPIRES,
             n + 3
         ));
-        vals.push(Val::Int(tick));
-        vals.push(Val::Int(key));
-        vals.push(Val::Int(tick));
+        vals.push(Scalar::Int(tick));
+        vals.push(Scalar::Int(key));
+        vals.push(Scalar::Int(tick));
         let changed = self
             .wire
             .run(&text, &vals)
             .await
-            .map_err(|err| super::util::claim(unit, err))?;
+            .map_err(|err| super::cast::claim(unit, err))?;
         if changed == 0 {
             return Err(Error::Adapt(format!("missing row {key}")));
         }
@@ -153,7 +153,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let changed = self
             .wire
-            .run(&text, &[Val::Int(tick), Val::Int(key)])
+            .run(&text, &[Scalar::Int(tick), Scalar::Int(key)])
             .await?;
         if changed == 0 {
             return Err(Error::Adapt(format!("missing row {key}")));

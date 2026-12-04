@@ -181,9 +181,9 @@ impl Resource for Org {
     }
 }
 
-pub struct Optional;
+pub struct Free;
 
-impl Resource for Optional {
+impl Resource for Free {
     fn name() -> &'static str {
         "Doc"
     }

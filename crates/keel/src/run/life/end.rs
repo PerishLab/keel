@@ -2,7 +2,7 @@ use super::*;
 use crate::adapt::Error;
 use crate::ddl::{self, Grain, Lock};
 use crate::plan::{Edge, Plan, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 const FALL: &str = "\"@fall\"";
 
@@ -14,7 +14,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::seat(unit),
             ddl::KEY
         );
-        let rows = self.wire.rows(&text, &[Val::Int(key)]).await?;
+        let rows = self.wire.rows(&text, &[Scalar::Int(key)]).await?;
         rows.first().map(|line| Row::read(unit, line)).transpose()
     }
 
@@ -70,7 +70,7 @@ impl<'a, W: Wire> Work<'a, W> {
         self.wire
             .run(
                 &format!("INSERT INTO {FALL} (unit, layer, key) VALUES (?1, 0, ?2)"),
-                &[Val::Text(root.key()), Val::Int(key)],
+                &[Scalar::Text(root.key()), Scalar::Int(key)],
             )
             .await?;
         Ok(())
@@ -109,11 +109,11 @@ impl<'a, W: Wire> Work<'a, W> {
                     ddl::EXPIRES
                 );
                 let args = [
-                    Val::Text(unit.key()),
-                    Val::Int(layer + 1),
-                    Val::Text(parent.clone()),
-                    Val::Int(layer),
-                    Val::Int(at),
+                    Scalar::Text(unit.key()),
+                    Scalar::Int(layer + 1),
+                    Scalar::Text(parent.clone()),
+                    Scalar::Int(layer),
+                    Scalar::Int(at),
                 ];
                 if self.wire.run(&text, &args).await? > 0 && !next.contains(&unit.key()) {
                     next.push(unit.key());
@@ -136,7 +136,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::KEY
         );
         self.wire
-            .rows(&text, &[Val::Text(unit.into()), Val::Int(layer)])
+            .rows(&text, &[Scalar::Text(unit.into()), Scalar::Int(layer)])
             .await?;
         Ok(())
     }
@@ -155,7 +155,11 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::EXPIRES,
             ddl::EXPIRES
         );
-        let args = [Val::Int(time.0), Val::Int(time.1), Val::Text(unit.into())];
+        let args = [
+            Scalar::Int(time.0),
+            Scalar::Int(time.1),
+            Scalar::Text(unit.into()),
+        ];
         if self.wire.run(&text, &args).await? as i64 != count {
             return Err(Error::Adapt(format!("missing row in {}", seat.name())));
         }
@@ -171,7 +175,7 @@ impl<'a, W: Wire> Work<'a, W> {
                     continue;
                 }
                 let text = held(holder, edge);
-                let args = [Val::Text(unit.into()), Val::Int(at)];
+                let args = [Scalar::Text(unit.into()), Scalar::Int(at)];
                 if !self.wire.rows(&text, &args).await?.is_empty() {
                     return Ok(true);
                 }

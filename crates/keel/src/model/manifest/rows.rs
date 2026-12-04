@@ -13,7 +13,7 @@ pub(crate) struct Line {
 
 pub(crate) struct Sheet<'a>(pub(crate) &'a [Line]);
 
-struct At<'a> {
+struct Site<'a> {
     key: &'a str,
     bond: &'a str,
     name: &'a str,
@@ -156,7 +156,7 @@ impl Sheet<'_> {
                 continue;
             }
             let name = line.pick("name")?;
-            let at = At {
+            let at = Site {
                 key,
                 bond,
                 name: &name,
@@ -180,7 +180,7 @@ impl Sheet<'_> {
         Ok(out)
     }
 
-    fn sift(&self, at: &At<'_>, kind: &str) -> Result<Vec<String>, String> {
+    fn sift(&self, at: &Site<'_>, kind: &str) -> Result<Vec<String>, String> {
         let head = if kind == SCOPE { "scope" } else { "value" };
         let mut out = Vec::new();
         for line in self.0.iter().filter(|line| line.unit == kind) {

@@ -1,6 +1,6 @@
 use crate::adapt::{Error, Store};
 use crate::ddl::Grain;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow, SqliteTransactionManager};
 use sqlx::{AssertSqlSafe, ConnectOptions, Row as _, TypeInfo as _, ValueRef as _};
 use sqlx_core::transaction::TransactionManager;
@@ -34,7 +34,7 @@ impl Wire for Sqlite {
         Grain::Lite
     }
 
-    async fn run(&mut self, text: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, text: &str, args: &[Scalar]) -> Result<u64, Error> {
         let done = load(text, args)
             .execute(&mut self.conn)
             .await
@@ -42,7 +42,7 @@ impl Wire for Sqlite {
         Ok(done.rows_affected())
     }
 
-    async fn plant(&mut self, text: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, text: &str, args: &[Scalar]) -> Result<i64, Error> {
         let done = load(text, args)
             .execute(&mut self.conn)
             .await
@@ -50,7 +50,7 @@ impl Wire for Sqlite {
         Ok(done.last_insert_rowid())
     }
 
-    async fn rows(&mut self, text: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, text: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         let rows = load(text, args)
             .fetch_all(&mut self.conn)
             .await
@@ -83,26 +83,26 @@ impl Wire for Sqlite {
 
     async fn epoch(&mut self) -> Result<Option<String>, Error> {
         let rows = self.rows("PRAGMA data_version", &[]).await?;
-        Ok(rows.first().and_then(|row| row.first()).map(Val::text))
+        Ok(rows.first().and_then(|row| row.first()).map(Scalar::text))
     }
 }
 
 fn load(
     text: &str,
-    args: &[Val],
+    args: &[Scalar],
 ) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     let mut query = sqlx::query::<sqlx::Sqlite>(AssertSqlSafe(text.to_string()));
     for arg in args {
         query = match arg {
-            Val::Null => query.bind(None::<i64>),
-            Val::Int(value) => query.bind(*value),
-            Val::Text(value) => query.bind(value.clone()),
+            Scalar::Null => query.bind(None::<i64>),
+            Scalar::Int(value) => query.bind(*value),
+            Scalar::Text(value) => query.bind(value.clone()),
         };
     }
     query
 }
 
-fn line(row: &SqliteRow) -> Result<Vec<Val>, Error> {
+fn line(row: &SqliteRow) -> Result<Vec<Scalar>, Error> {
     let mut out = Vec::with_capacity(row.len());
     for at in 0..row.len() {
         out.push(lift(row, at)?);
@@ -110,14 +110,14 @@ fn line(row: &SqliteRow) -> Result<Vec<Val>, Error> {
     Ok(out)
 }
 
-fn lift(row: &SqliteRow, at: usize) -> Result<Val, Error> {
+fn lift(row: &SqliteRow, at: usize) -> Result<Scalar, Error> {
     let cell = row.try_get_raw(at).map_err(sql)?;
     if cell.is_null() {
-        return Ok(Val::Null);
+        return Ok(Scalar::Null);
     }
     match cell.type_info().name() {
-        "INTEGER" | "BOOLEAN" => row.try_get::<i64, _>(at).map(Val::Int).map_err(sql),
-        "TEXT" => row.try_get::<String, _>(at).map(Val::Text).map_err(sql),
+        "INTEGER" | "BOOLEAN" => row.try_get::<i64, _>(at).map(Scalar::Int).map_err(sql),
+        "TEXT" => row.try_get::<String, _>(at).map(Scalar::Text).map_err(sql),
         _ => Err(Error::Store(Store::Fault("unsupported column type".into()))),
     }
 }

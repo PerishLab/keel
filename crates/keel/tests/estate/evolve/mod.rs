@@ -7,7 +7,7 @@ use super::world::*;
 use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::estate::{Check, Fault};
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{Cell, Ends, bind};
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn denied() {
     let rows = wire
         .rows(
             "SELECT value FROM \"@clock\" WHERE name = ?1",
-            &[Val::Text("generation".into())],
+            &[Scalar::Text("generation".into())],
         )
         .await
         .expect("clock");
@@ -219,7 +219,7 @@ async fn bonded() {
 async fn required() {
     let path = spot("required");
     let core = crate::support::boot(
-        pair::<Org, Optional>(),
+        pair::<Org, Free>(),
         Sqlite::file(&path).await.expect("first"),
     )
     .await
@@ -248,7 +248,7 @@ async fn required() {
 async fn absent() {
     let path = spot("absent");
     let core = crate::support::boot(
-        pair::<Org, Optional>(),
+        pair::<Org, Free>(),
         Sqlite::file(&path).await.expect("first"),
     )
     .await

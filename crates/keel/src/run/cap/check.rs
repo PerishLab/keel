@@ -42,9 +42,9 @@ impl Deed<'_> {
     fn names(&self, who: Who) -> bool {
         match self.who() {
             "anon" => true,
-            "all" => matches!(who, Who::Op(_)),
+            "all" => matches!(who, Who::Operator(_)),
             id => match who {
-                Who::Op(op) => id.parse::<i64>().is_ok_and(|n| n == op),
+                Who::Operator(op) => id.parse::<i64>().is_ok_and(|n| n == op),
                 _ => false,
             },
         }
@@ -59,7 +59,7 @@ impl Deed<'_> {
         if self.names(who) {
             return Ok(true);
         }
-        let Who::Op(op) = who else {
+        let Who::Operator(op) = who else {
             return Ok(false);
         };
         let Some((place, id)) = self.who().split_once(' ') else {

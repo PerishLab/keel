@@ -1,5 +1,5 @@
 use crate::probe::{Org, Repo, Tally, stand};
-use keel::{Graph, Op, form};
+use keel::{Cmp, Graph, form};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -16,7 +16,7 @@ async fn exact() {
             .await
             .expect("put");
     }
-    let tree = form("Org").when("id", Op::Eq, &format!("+0{wanted}"));
+    let tree = form("Org").when("id", Cmp::Eq, &format!("+0{wanted}"));
     tally.materialized.store(0, Ordering::Relaxed);
     let row = core.one(&tree).await.expect("point").expect("row");
     assert_eq!(row.key(), wanted);
@@ -24,7 +24,7 @@ async fn exact() {
     assert_eq!(tally.materialized.load(Ordering::Relaxed), 1);
 
     tally.materialized.store(0, Ordering::Relaxed);
-    let denied = tree.clone().when("name", Op::Eq, "other");
+    let denied = tree.clone().when("name", Cmp::Eq, "other");
     assert!(core.one(&denied).await.expect("mixed").is_none());
     assert_eq!(tally.materialized.load(Ordering::Relaxed), 1);
     let counted = core.ask(&tree.clone().count()).await.expect("count");
@@ -46,14 +46,14 @@ async fn exact() {
 
     tally.materialized.store(0, Ordering::Relaxed);
     assert!(
-        core.one(&form("Org").when("id", Op::Eq, "9999"))
+        core.one(&form("Org").when("id", Cmp::Eq, "9999"))
             .await
             .expect("missing")
             .is_none()
     );
     assert_eq!(tally.materialized.load(Ordering::Relaxed), 0);
     assert!(
-        core.one(&form("Org").when("id", Op::Eq, "invalid"))
+        core.one(&form("Org").when("id", Cmp::Eq, "invalid"))
             .await
             .is_err()
     );
@@ -71,7 +71,7 @@ async fn expiry() {
         .put("Repo", &[("name", "repo"), ("org", &owner.to_string())])
         .await
         .expect("repo");
-    let tree = form("Repo").when("id", Op::Eq, &repo.to_string());
+    let tree = form("Repo").when("id", Cmp::Eq, &repo.to_string());
     assert_eq!(
         core.one(&tree).await.expect("live").expect("repo").key(),
         repo
@@ -99,8 +99,8 @@ async fn authority() {
         .put("Org", &[("name", "hidden")])
         .await
         .expect("hidden");
-    let open = form("Org").when("id", Op::Eq, &visible.to_string());
-    let closed = form("Org").when("id", Op::Eq, &hidden.to_string());
+    let open = form("Org").when("id", Cmp::Eq, &visible.to_string());
+    let closed = form("Org").when("id", Cmp::Eq, &hidden.to_string());
     assert!(core.one(&closed).await.expect("possession").is_some());
     assert!(core.of(1).one(&open).await.expect("no grant").is_none());
     let grant = core

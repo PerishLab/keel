@@ -1,4 +1,4 @@
-use keel::query::{self, Op, Rank, Slice};
+use keel::query::{self, Cmp, Rank, Slice};
 
 #[tokio::test]
 async fn parse() {
@@ -16,7 +16,7 @@ async fn parse() {
     let tree = query::parse(r#"from Student where nickname = "ada""#).expect("where");
     assert_eq!(tree.preds().len(), 1);
     assert_eq!(tree.preds()[0].field(), "nickname");
-    assert_eq!(tree.preds()[0].op(), Op::Eq);
+    assert_eq!(tree.preds()[0].cmp(), Cmp::Eq);
     assert_eq!(tree.preds()[0].value(), "ada");
     assert_eq!(
         query::digest(&tree),
@@ -24,13 +24,13 @@ async fn parse() {
     );
 
     let tree = query::parse(r#"from Student where nickname != "ada""#).expect("ne");
-    assert_eq!(tree.preds()[0].op(), Op::Ne);
+    assert_eq!(tree.preds()[0].cmp(), Cmp::Ne);
 
     let tree = query::parse(r#"from Student where nickname in ("ada", "bob")"#).expect("in");
-    assert_eq!(tree.preds()[0].op(), Op::In);
+    assert_eq!(tree.preds()[0].cmp(), Cmp::In);
 
     let tree = query::parse(r#"from Student where nickname like "da""#).expect("like");
-    assert_eq!(tree.preds()[0].op(), Op::Like);
+    assert_eq!(tree.preds()[0].cmp(), Cmp::Like);
     assert_eq!(tree.preds()[0].value(), "da");
     assert_eq!(
         query::digest(&tree),
@@ -42,7 +42,7 @@ async fn parse() {
     assert_eq!(query::digest(&tree), "from student slice live link classes");
 
     let tree = query::parse(r#"from Student where courses some (grade = "A")"#).expect("some");
-    assert_eq!(tree.preds()[0].op(), Op::Some);
+    assert_eq!(tree.preds()[0].cmp(), Cmp::Some);
     assert_eq!(tree.preds()[0].field(), "courses");
     assert_eq!(tree.preds()[0].nest().expect("nest").field(), "grade");
     assert_eq!(

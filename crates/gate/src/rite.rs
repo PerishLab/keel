@@ -2,7 +2,7 @@ use crate::{Deny, Gate, TTL, digest, wild};
 use axum::http::HeaderMap;
 use keel::adapt::Error;
 use keel::life::tick;
-use keel::{Op, Wire, form};
+use keel::{Cmp, Wire, form};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Seed<'a> {
@@ -117,7 +117,7 @@ impl<W: Wire + 'static> Gate<W> {
 
     async fn fell(&self, unit: &str, hash: &str) -> Result<(), Deny> {
         let face = self.core.of(self.svc);
-        let ask = form(unit).when("hash", Op::Eq, hash);
+        let ask = form(unit).when("hash", Cmp::Eq, hash);
         let held = face.one(&ask).await.map_err(Deny::from)?;
         let Some(row) = held else {
             return Err(Deny::gone(unit));
@@ -136,10 +136,10 @@ impl<W: Wire + 'static> Gate<W> {
 
 async fn held<W: Wire>(face: &keel::Face<'_, W>, seed: &Seed<'_>) -> Result<bool, Error> {
     let ask = form("@grant")
-        .when("who", Op::Eq, seed.who)
-        .when("verb", Op::Eq, seed.verb)
-        .when("unit", Op::Eq, seed.unit)
-        .when("scope", Op::Eq, seed.scope)
+        .when("who", Cmp::Eq, seed.who)
+        .when("verb", Cmp::Eq, seed.verb)
+        .when("unit", Cmp::Eq, seed.unit)
+        .when("scope", Cmp::Eq, seed.scope)
         .count();
     Ok(face.ask(&ask).await?.count().is_some_and(|count| count > 0))
 }

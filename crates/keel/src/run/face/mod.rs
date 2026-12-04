@@ -216,7 +216,7 @@ pub struct Core<W: Wire> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Who {
     Sudo,
-    Op(i64),
+    Operator(i64),
     Anon,
 }
 
@@ -235,7 +235,7 @@ fn label(who: Who) -> String {
     match who {
         Who::Sudo => "sudo".into(),
         Who::Anon => "anon".into(),
-        Who::Op(id) => id.to_string(),
+        Who::Operator(id) => id.to_string(),
     }
 }
 

@@ -25,10 +25,10 @@ struct Row {
     path: String,
     #[serde(
         default,
-        skip_serializing_if = "Present::absent",
-        deserialize_with = "Present::held"
+        skip_serializing_if = "Offer::absent",
+        deserialize_with = "Offer::held"
     )]
-    value: Present,
+    value: Offer,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,13 +39,13 @@ struct Field {
 }
 
 #[derive(Clone, Debug, Default)]
-enum Present {
+enum Offer {
     #[default]
     Absent,
     Held(Value),
 }
 
-impl Present {
+impl Offer {
     fn absent(&self) -> bool {
         matches!(self, Self::Absent)
     }
@@ -55,7 +55,7 @@ impl Present {
     }
 }
 
-impl Serialize for Present {
+impl Serialize for Offer {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Held(value) => value.serialize(serializer),
@@ -126,12 +126,12 @@ impl Row {
             Condition::Equal { path, value } => Self {
                 kind: "equal".into(),
                 path: text(path),
-                value: Present::Held(value.clone()),
+                value: Offer::Held(value.clone()),
             },
             Condition::Missing(path) => Self {
                 kind: "missing".into(),
                 path: text(path),
-                value: Present::Absent,
+                value: Offer::Absent,
             },
         }
     }
@@ -140,15 +140,15 @@ impl Row {
         let path = path(&self.path)?;
         match self.kind.as_str() {
             "equal" => match self.value {
-                Present::Held(value) => {
+                Offer::Held(value) => {
                     Document::new(value.clone()).map_err(Error::Document)?;
                     Ok(Condition::Equal { path, value })
                 }
-                Present::Absent => Err(Error::Query("equal needs a value".into())),
+                Offer::Absent => Err(Error::Query("equal needs a value".into())),
             },
             "missing" => match self.value {
-                Present::Absent => Ok(Condition::Missing(path)),
-                Present::Held(_) => Err(Error::Query("missing takes no value".into())),
+                Offer::Absent => Ok(Condition::Missing(path)),
+                Offer::Held(_) => Err(Error::Query("missing takes no value".into())),
             },
             _ => Err(Error::Query("unknown condition kind".into())),
         }

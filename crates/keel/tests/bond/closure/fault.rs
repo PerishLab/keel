@@ -1,7 +1,7 @@
 use super::*;
 use keel::adapt::Error;
 use keel::ddl::Grain;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,7 +15,7 @@ impl<W: Wire> Wire for Fail<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         if self.armed.load(Ordering::SeqCst)
             && (sql.starts_with("INSERT INTO \"actor_members_closure\"")
                 || sql.starts_with("UPDATE \"actor_members_closure\""))
@@ -25,11 +25,11 @@ impl<W: Wire> Wire for Fail<W> {
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 
@@ -72,7 +72,7 @@ async fn batch() {
 }
 
 #[tokio::test]
-async fn cutback() {
+async fn abort() {
     let armed = Arc::new(AtomicBool::new(false));
     let wire = Fail {
         wire: Sqlite::memory().await.expect("db"),

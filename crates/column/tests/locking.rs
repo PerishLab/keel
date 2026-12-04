@@ -2,11 +2,11 @@
 mod support;
 
 use std::fs;
-use support::{store, temp};
+use support::{scratch, store};
 
 #[tokio::test]
 async fn exclusive() {
-    let home = temp("exclusive");
+    let home = scratch("exclusive");
     let (core, first) = store(&home).await;
     let path = home.join("column/lock");
     assert_eq!(probe(&path), 75);

@@ -1,9 +1,9 @@
-use super::util::*;
+use super::cast::*;
 use super::*;
 use crate::adapt::Error;
 use crate::ddl::{self, Lock};
 use crate::plan::{Edge, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 impl<'a, W: Wire> Work<'a, W> {
     pub(crate) async fn tie(
@@ -60,7 +60,11 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let clock = crate::estate::clock::bond(&unit.key(), edge.name());
         let key = crate::estate::next(self.wire, &clock).await?;
-        let mut vals: Vec<Val> = vec![Val::Int(key), Val::Int(ends.left), Val::Int(ends.right)];
+        let mut vals: Vec<Scalar> = vec![
+            Scalar::Int(key),
+            Scalar::Int(ends.left),
+            Scalar::Int(ends.right),
+        ];
         for slot in edge.fields() {
             let hit = fields
                 .iter()
@@ -69,9 +73,9 @@ impl<'a, W: Wire> Work<'a, W> {
                 .unwrap_or("");
             vals.push(slot.bind(hit)?);
         }
-        vals.push(Val::Null);
-        vals.push(Val::Int(tick));
-        vals.push(Val::Int(tick));
+        vals.push(Scalar::Null);
+        vals.push(Scalar::Int(tick));
+        vals.push(Scalar::Int(tick));
         self.wire.run(&text, &vals).await?;
         self.refresh(unit, edge).await?;
         Ok(key)
@@ -103,7 +107,7 @@ impl<'a, W: Wire> Work<'a, W> {
         }
         let tick = now();
         let mut text = format!("UPDATE {} SET ", ddl::joint(unit, edge.name()));
-        let mut vals: Vec<Val> = Vec::new();
+        let mut vals: Vec<Scalar> = Vec::new();
         for (i, (col, val)) in fields.iter().enumerate() {
             if i > 0 {
                 text.push_str(", ");
@@ -124,9 +128,9 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::EXPIRES,
             n + 3
         ));
-        vals.push(Val::Int(tick));
-        vals.push(Val::Int(key));
-        vals.push(Val::Int(tick));
+        vals.push(Scalar::Int(tick));
+        vals.push(Scalar::Int(key));
+        vals.push(Scalar::Int(tick));
         let changed = self.wire.run(&text, &vals).await?;
         if changed == 0 {
             return Err(Error::Adapt(format!("missing tie {key}")));
@@ -150,7 +154,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let rows = self
             .wire
-            .rows(&text, &[Val::Int(key), Val::Int(tick)])
+            .rows(&text, &[Scalar::Int(key), Scalar::Int(tick)])
             .await?;
         let line = rows
             .first()
@@ -193,7 +197,7 @@ impl<'a, W: Wire> Work<'a, W> {
         let mut out = Vec::new();
         for line in self
             .wire
-            .rows(&text, &[Val::Int(left), Val::Int(tick)])
+            .rows(&text, &[Scalar::Int(left), Scalar::Int(tick)])
             .await?
         {
             out.push(Tie::read(edge, &line)?);
@@ -217,7 +221,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let n = self
             .wire
-            .run(&text, &[Val::Int(tick), Val::Int(key)])
+            .run(&text, &[Scalar::Int(tick), Scalar::Int(key)])
             .await?;
         if n == 0 {
             return Err(Error::Adapt(format!("missing tie {key}")));
@@ -250,7 +254,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let found = !self
             .wire
-            .rows(&text, &[Val::Int(key), Val::Int(tick)])
+            .rows(&text, &[Scalar::Int(key), Scalar::Int(tick)])
             .await?
             .is_empty();
         Ok(found)
@@ -275,7 +279,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::EXPIRES,
             ddl::EXPIRES
         );
-        let args = [Val::Int(left), Val::Int(right), Val::Int(tick)];
+        let args = [Scalar::Int(left), Scalar::Int(right), Scalar::Int(tick)];
         let found = !self.wire.rows(&text, &args).await?.is_empty();
         Ok(found)
     }

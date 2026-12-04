@@ -4,13 +4,13 @@ use crate::adapt::Error;
 use crate::ddl::Grain;
 use crate::model::manifest::digest;
 use crate::plan::Plan;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-type Row = Vec<Val>;
+type Row = Vec<Scalar>;
 
 struct Projection {
     script: Vec<String>,
@@ -131,7 +131,7 @@ async fn build<W: Wire>(generation: i64, expected: &[Row], wire: &mut W) -> Resu
     }
     wire.run(
         "UPDATE \"@estate\" SET shape = ?1 WHERE id = 1",
-        &[Val::Text(frame(&after))],
+        &[Scalar::Text(frame(&after))],
     )
     .await?;
     Ok(())

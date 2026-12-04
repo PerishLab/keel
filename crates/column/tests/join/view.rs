@@ -102,7 +102,14 @@ async fn projection() {
     }
     store.write("all", rows).await.unwrap();
     let (found, open) = read(&store, &query()).await;
-    assert_eq!(found, vec![(1, Some(10), true)]);
+    assert_eq!(
+        found,
+        vec![Joined {
+            left: 1,
+            right: Some(10),
+            present: true
+        }]
+    );
     assert!(open.scan.memory < 1024);
     store.seal(u64::MAX).await.unwrap();
     let (_, joined) = read(&store, &query()).await;

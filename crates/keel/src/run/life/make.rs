@@ -1,11 +1,11 @@
-use super::util::*;
+use super::cast::*;
 use super::*;
 use crate::adapt::Error;
 use crate::bond;
 use crate::ddl;
 use crate::plan::{Edge, Plan, Slot, Unit};
 use crate::spec::Only;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 impl<'a, W: Wire> Work<'a, W> {
     pub(crate) fn new(wire: &'a mut W, plan: &'a Plan) -> Self {
@@ -53,7 +53,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let clock = crate::estate::clock::unit(&unit.key());
         let key = crate::estate::next(self.wire, &clock).await?;
-        let mut vals: Vec<Val> = vec![Val::Int(key)];
+        let mut vals: Vec<Scalar> = vec![Scalar::Int(key)];
         for slot in unit.fields() {
             if let Some(scope) = slot.serial() {
                 vals.push(self.next(unit, slot, scope, fields).await?);
@@ -61,7 +61,7 @@ impl<'a, W: Wire> Work<'a, W> {
             }
             vals.push(match seek(fields, slot.name()) {
                 Some(hit) => slot.bind(hit)?,
-                None if !slot.need() => Val::Null,
+                None if !slot.need() => Scalar::Null,
                 None if slot.rule().fallback().is_some() => {
                     slot.bind(slot.rule().fallback().expect("fallback"))?
                 }
@@ -74,9 +74,9 @@ impl<'a, W: Wire> Work<'a, W> {
             let hit = pluck(fields, edge.name());
             vals.push(self.point(unit, edge, hit, None).await?);
         }
-        vals.push(Val::Null);
-        vals.push(Val::Int(tick));
-        vals.push(Val::Int(tick));
+        vals.push(Scalar::Null);
+        vals.push(Scalar::Int(tick));
+        vals.push(Scalar::Int(tick));
         self.solid(unit, fields, None).await?;
         self.wire
             .run(&text, &vals)
@@ -118,7 +118,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::KEY,
             ddl::EXPIRES
         );
-        let mut vals = vec![value, Val::Int(me)];
+        let mut vals = vec![value, Scalar::Int(me)];
         if let Only::Per(rels) = slot.only() {
             for rel in rels {
                 let col = unit.column(rel)?;
@@ -142,12 +142,12 @@ impl<'a, W: Wire> Work<'a, W> {
         edge: &Edge,
         value: &str,
         myself: Option<i64>,
-    ) -> Result<Val, Error> {
+    ) -> Result<Scalar, Error> {
         if value.is_empty() {
             if edge.need() {
                 return Err(Error::Adapt(format!("missing ref {}", edge.name())));
             }
-            return Ok(Val::Null);
+            return Ok(Scalar::Null);
         }
         let key = value
             .parse::<i64>()
@@ -162,7 +162,7 @@ impl<'a, W: Wire> Work<'a, W> {
         if edge.kind() == bond::Kind::One2one {
             self.lone(unit, edge, key, myself).await?;
         }
-        Ok(Val::Int(key))
+        Ok(Scalar::Int(key))
     }
 
     pub(super) async fn next(
@@ -171,11 +171,11 @@ impl<'a, W: Wire> Work<'a, W> {
         slot: &Slot,
         scope: &str,
         fields: &[(&str, &str)],
-    ) -> Result<Val, Error> {
+    ) -> Result<Scalar, Error> {
         let hold = anchor(unit, fields, None, scope)?;
         let name = crate::estate::clock::serial(&unit.key(), slot.name(), &hold)?;
         let key = crate::estate::next(self.wire, &name).await?;
-        Ok(Val::Int(key))
+        Ok(Scalar::Int(key))
     }
 
     pub(super) async fn lone(
@@ -192,7 +192,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::KEY,
             ddl::EXPIRES
         );
-        let args = [Val::Int(key), Val::Int(myself.unwrap_or(0))];
+        let args = [Scalar::Int(key), Scalar::Int(myself.unwrap_or(0))];
         if !self.wire.rows(&text, &args).await?.is_empty() {
             return Err(Error::Adapt("live ref exists".into()));
         }
@@ -205,7 +205,7 @@ impl<'a, W: Wire> Work<'a, W> {
         col: &str,
         val: &str,
         myself: i64,
-    ) -> Result<(String, Val), Error> {
+    ) -> Result<(String, Scalar), Error> {
         if let Some(edge) = unit.refs().find(|e| e.name() == col) {
             let cell = self.point(unit, edge, val, Some(myself)).await?;
             return Ok((ddl::side(edge.name()), cell));
@@ -233,7 +233,7 @@ impl<'a, W: Wire> Work<'a, W> {
         );
         let rows = self
             .wire
-            .rows(&text, &[Val::Int(key), Val::Int(tick)])
+            .rows(&text, &[Scalar::Int(key), Scalar::Int(tick)])
             .await?;
         match rows.first() {
             Some(line) => Row::read(unit, line),
@@ -252,7 +252,7 @@ impl<'a, W: Wire> Work<'a, W> {
             ddl::KEY
         );
         let mut out = Vec::new();
-        for line in self.wire.rows(&text, &[Val::Int(tick)]).await? {
+        for line in self.wire.rows(&text, &[Scalar::Int(tick)]).await? {
             out.push(Row::read(unit, &line)?);
         }
         Ok(out)
@@ -261,7 +261,7 @@ impl<'a, W: Wire> Work<'a, W> {
     pub(crate) async fn equal(
         &mut self,
         unit: &Unit,
-        fields: &[(String, Val)],
+        fields: &[(String, Scalar)],
     ) -> Result<Vec<Row>, Error> {
         let mut text = format!("SELECT {} FROM {} WHERE ", unit.sheet(), ddl::seat(unit));
         let mut args = Vec::with_capacity(fields.len() + 1);
@@ -279,7 +279,7 @@ impl<'a, W: Wire> Work<'a, W> {
             args.len() + 1,
             ddl::KEY
         ));
-        args.push(Val::Int(now()));
+        args.push(Scalar::Int(now()));
         self.wire
             .rows(&text, &args)
             .await?

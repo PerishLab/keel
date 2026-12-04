@@ -2,11 +2,11 @@ use super::{Ends, Work, now};
 use crate::adapt::Error;
 use crate::ddl;
 use crate::plan::{Edge, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Pair = (i64, i64);
-type Held = BTreeMap<Pair, Vec<i64>>;
+type Hop = (i64, i64);
+type Held = BTreeMap<Hop, Vec<i64>>;
 
 pub(super) fn writable(edge: &Edge) -> Result<(), Error> {
     if edge.derived() {
@@ -80,7 +80,7 @@ impl<W: Wire> Work<'_, W> {
         Ok(())
     }
 
-    async fn pairs(&mut self, unit: &Unit, edge: &Edge, tick: i64) -> Result<Vec<Pair>, Error> {
+    async fn pairs(&mut self, unit: &Unit, edge: &Edge, tick: i64) -> Result<Vec<Hop>, Error> {
         let left = ddl::col(&ddl::side(unit.name()));
         let right = ddl::col(&ddl::mate(unit.name(), edge.name(), edge.target()));
         let text = format!(
@@ -89,7 +89,7 @@ impl<W: Wire> Work<'_, W> {
             ddl::EXPIRES,
             ddl::EXPIRES
         );
-        let rows = self.wire.rows(&text, &[Val::Int(tick)]).await?;
+        let rows = self.wire.rows(&text, &[Scalar::Int(tick)]).await?;
         Ok(rows
             .into_iter()
             .map(|row| (row[0].int(), row[1].int()))
@@ -108,7 +108,7 @@ impl<W: Wire> Work<'_, W> {
             ddl::KEY
         );
         let mut held = Held::new();
-        for row in self.wire.rows(&text, &[Val::Int(tick)]).await? {
+        for row in self.wire.rows(&text, &[Scalar::Int(tick)]).await? {
             held.entry((row[1].int(), row[2].int()))
                 .or_default()
                 .push(row[0].int());
@@ -125,7 +125,7 @@ impl<W: Wire> Work<'_, W> {
             ddl::KEY
         );
         self.wire
-            .run(&text, &[Val::Int(tick), Val::Int(key)])
+            .run(&text, &[Scalar::Int(tick), Scalar::Int(key)])
             .await?;
         Ok(())
     }
@@ -134,7 +134,7 @@ impl<W: Wire> Work<'_, W> {
         &mut self,
         unit: &Unit,
         edge: &Edge,
-        pair: Pair,
+        pair: Hop,
         tick: i64,
     ) -> Result<(), Error> {
         let left = ddl::col(&ddl::side(unit.name()));
@@ -150,10 +150,10 @@ impl<W: Wire> Work<'_, W> {
         let clock = crate::estate::clock::bond(&unit.key(), edge.name());
         let key = crate::estate::next(self.wire, &clock).await?;
         let args = [
-            Val::Int(key),
-            Val::Int(pair.0),
-            Val::Int(pair.1),
-            Val::Int(tick),
+            Scalar::Int(key),
+            Scalar::Int(pair.0),
+            Scalar::Int(pair.1),
+            Scalar::Int(tick),
         ];
         self.wire.run(&text, &args).await?;
         Ok(())
@@ -168,7 +168,7 @@ fn derive<'a>(unit: &'a Unit, edge: &Edge) -> Result<&'a Edge, Error> {
         .ok_or_else(|| Error::Adapt(format!("missing bond {name}")))
 }
 
-fn reach(pairs: &[Pair]) -> BTreeSet<Pair> {
+fn reach(pairs: &[Hop]) -> BTreeSet<Hop> {
     let mut graph: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for &(left, right) in pairs {
         graph.entry(left).or_default().push(right);
@@ -180,7 +180,7 @@ fn reach(pairs: &[Pair]) -> BTreeSet<Pair> {
     out
 }
 
-fn walk(root: i64, graph: &BTreeMap<i64, Vec<i64>>, out: &mut BTreeSet<Pair>) {
+fn walk(root: i64, graph: &BTreeMap<i64, Vec<i64>>, out: &mut BTreeSet<Hop>) {
     let mut seen = BTreeSet::new();
     let mut open = graph.get(&root).cloned().unwrap_or_default();
     while let Some(right) = open.pop() {

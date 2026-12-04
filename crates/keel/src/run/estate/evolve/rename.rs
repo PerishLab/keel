@@ -1,7 +1,7 @@
 use crate::adapt::Error;
 use crate::estate::Fault;
 use crate::model::manifest::{Bond, Manifest, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 pub(crate) struct Rename {
     pub(crate) from: String,
@@ -55,7 +55,7 @@ impl Rename {
         if !wire
             .rows(
                 "SELECT value FROM \"@clock\" WHERE name = ?1",
-                &[Val::Text(target.clone())],
+                &[Scalar::Text(target.clone())],
             )
             .await?
             .is_empty()
@@ -65,8 +65,8 @@ impl Rename {
         wire.run(
             "UPDATE \"@clock\" SET name = ?1 WHERE name = ?2",
             &[
-                Val::Text(target),
-                Val::Text(super::super::clock::unit(&self.from)),
+                Scalar::Text(target),
+                Scalar::Text(super::super::clock::unit(&self.from)),
             ],
         )
         .await?;

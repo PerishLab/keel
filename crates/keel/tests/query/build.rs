@@ -1,6 +1,6 @@
 use crate::world::*;
 use keel::adapt::db::Sqlite;
-use keel::{Graph, Op, Rank, form};
+use keel::{Cmp, Graph, Rank, form};
 
 #[tokio::test]
 async fn build() {
@@ -23,7 +23,7 @@ async fn build() {
     }
 
     let quoted = core
-        .ask(&form("Score").when("name", Op::Eq, r#"a"b\c"#))
+        .ask(&form("Score").when("name", Cmp::Eq, r#"a"b\c"#))
         .await
         .expect("quoted");
     assert_eq!(quoted.rows().len(), 0);
@@ -31,7 +31,7 @@ async fn build() {
     let passed = core
         .ask(
             &form("Score")
-                .when("passed", Op::Eq, "true")
+                .when("passed", Cmp::Eq, "true")
                 .order("points", Rank::Desc),
         )
         .await
@@ -65,7 +65,7 @@ async fn build() {
     assert_eq!(some.rows().len(), 2);
 
     let tally = core
-        .ask(&form("Score").when("points", Op::Ge, "50").count())
+        .ask(&form("Score").when("points", Cmp::Ge, "50").count())
         .await
         .expect("tally");
     assert_eq!(tally.count(), Some(2));
@@ -82,11 +82,11 @@ async fn build() {
     assert!(top.cell("name").is_some());
 
     let none = core
-        .one(&form("Score").when("name", Op::Eq, "ghost"))
+        .one(&form("Score").when("name", Cmp::Eq, "ghost"))
         .await
         .expect("none");
     assert!(none.is_none());
 
-    let bad = core.ask(&form("Score").when("ghost", Op::Eq, "x")).await;
+    let bad = core.ask(&form("Score").when("ghost", Cmp::Eq, "x")).await;
     assert!(bad.is_err());
 }

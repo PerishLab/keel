@@ -5,13 +5,13 @@ mod support;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
-use support::{batch, everything, store, temp};
+use support::{batch, everything, scratch, store};
 
 const FAR: u64 = u64::MAX / 2;
 
 #[tokio::test]
 async fn idempotent() {
-    let home = temp("idempotent");
+    let home = scratch("idempotent");
     let (_core, store) = store(&home).await;
     store.append("t1", batch(1, 1)).await.expect("first");
     store.append("t1", batch(1, 1)).await.expect("again");
@@ -24,7 +24,7 @@ async fn idempotent() {
 
 #[tokio::test]
 async fn persisted() {
-    let home = temp("persisted");
+    let home = scratch("persisted");
     let expected = {
         let (_core, store) = store(&home).await;
         store.append("t1", batch(1, 1)).await.expect("sealed");
@@ -39,7 +39,7 @@ async fn persisted() {
 
 #[tokio::test]
 async fn torn() {
-    let home = temp("torn");
+    let home = scratch("torn");
     {
         let (_core, store) = store(&home).await;
         store.append("t1", batch(1, 1)).await.expect("first");
@@ -61,7 +61,7 @@ async fn torn() {
 
 #[tokio::test]
 async fn orphans() {
-    let home = temp("orphans");
+    let home = scratch("orphans");
     let part = {
         let (_core, store) = store(&home).await;
         store.append("t1", batch(1, 1)).await.expect("append");
@@ -82,7 +82,7 @@ async fn orphans() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained() {
-    let home = temp("retained");
+    let home = scratch("retained");
     let (_core, store) = store(&home).await;
     let store = Arc::new(store);
     store.append("old", batch(1, 1)).await.expect("old");

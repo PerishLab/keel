@@ -3,7 +3,7 @@ use keel::adapt::db::Sqlite;
 use keel::atom::Kind;
 use keel::bind;
 use keel::spec::Spec;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 
 #[tokio::test]
 async fn declarations() {
@@ -58,7 +58,7 @@ async fn collision() {
     let mut wire = Sqlite::file(&path).await.expect("wire");
     wire.run(
         "INSERT INTO \"@clock\" (name, value) VALUES (?1, ?2)",
-        &[Val::Text("unit:root:new".into()), Val::Int(50)],
+        &[Scalar::Text("unit:root:new".into()), Scalar::Int(50)],
     )
     .await
     .expect("historical clock");
@@ -78,6 +78,6 @@ async fn collision() {
         wire.rows("SELECT COUNT(*) FROM \"@generation\"", &[])
             .await
             .expect("rollback"),
-        vec![vec![Val::Int(1)]]
+        vec![vec![Scalar::Int(1)]]
     );
 }

@@ -212,7 +212,7 @@ impl keel::Wire for Tally {
     async fn run(
         &mut self,
         sql: &str,
-        args: &[keel::wire::Val],
+        args: &[keel::wire::Scalar],
     ) -> Result<u64, keel::adapt::Error> {
         self.note(sql);
         self.wire.run(sql, args).await
@@ -221,7 +221,7 @@ impl keel::Wire for Tally {
     async fn plant(
         &mut self,
         sql: &str,
-        args: &[keel::wire::Val],
+        args: &[keel::wire::Scalar],
     ) -> Result<i64, keel::adapt::Error> {
         self.note(sql);
         self.wire.plant(sql, args).await
@@ -230,8 +230,8 @@ impl keel::Wire for Tally {
     async fn rows(
         &mut self,
         sql: &str,
-        args: &[keel::wire::Val],
-    ) -> Result<Vec<Vec<keel::wire::Val>>, keel::adapt::Error> {
+        args: &[keel::wire::Scalar],
+    ) -> Result<Vec<Vec<keel::wire::Scalar>>, keel::adapt::Error> {
         self.note(sql);
         self.wire.rows(sql, args).await
     }

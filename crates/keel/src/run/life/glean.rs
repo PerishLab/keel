@@ -204,7 +204,9 @@ impl<W: Wire> Work<'_, W> {
             crate::ddl::KEY
         );
         for key in keys {
-            self.wire.run(&text, &[crate::wire::Val::Int(*key)]).await?;
+            self.wire
+                .run(&text, &[crate::wire::Scalar::Int(*key)])
+                .await?;
         }
         Ok(())
     }

@@ -76,7 +76,7 @@ fn foreign() {
 }
 
 #[test]
-fn compat() {
+fn basic() {
     let code = emitted(
         parse_quote!(),
         parse_quote! {
@@ -86,7 +86,7 @@ fn compat() {
             }
         },
     )
-    .expect("compat");
+    .expect("basic");
     assert!(code.contains("stringify ! (Member)"), "{code}");
     assert!(code.contains(". field (\"branch\""), "{code}");
 }

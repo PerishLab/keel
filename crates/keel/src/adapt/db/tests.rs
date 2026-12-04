@@ -225,7 +225,7 @@ async fn append(wire: &mut Sqlite, body: &str) -> Result<(), Error> {
         wire.rows("SELECT count(*) FROM note", &[]).await?;
         wire.run(
             "INSERT INTO note (body) VALUES (?)",
-            &[Val::Text(body.into())],
+            &[Scalar::Text(body.into())],
         )
         .await?;
         wire.script("COMMIT").await

@@ -85,7 +85,7 @@ impl Scan<'_> {
             let value = self.quoted()?;
             return Ok(Pred {
                 field,
-                op: Op::Has,
+                cmp: Cmp::Has,
                 values: vec![value],
                 nest: None,
             });
@@ -97,7 +97,7 @@ impl Scan<'_> {
             self.ch(')')?;
             return Ok(Pred {
                 field,
-                op: Op::Some,
+                cmp: Cmp::Some,
                 values: Vec::new(),
                 nest: Some(Box::new(nest)),
             });
@@ -111,7 +111,7 @@ impl Scan<'_> {
             self.kw("null")?;
             return Ok(Pred {
                 field,
-                op: Op::Null,
+                cmp: Cmp::Null,
                 values: Vec::new(),
                 nest: None,
             });
@@ -120,7 +120,7 @@ impl Scan<'_> {
             let values = self.list()?;
             return Ok(Pred {
                 field,
-                op: Op::In,
+                cmp: Cmp::In,
                 values,
                 nest: None,
             });
@@ -130,17 +130,17 @@ impl Scan<'_> {
             let value = self.quoted()?;
             return Ok(Pred {
                 field,
-                op: Op::Like,
+                cmp: Cmp::Like,
                 values: vec![value],
                 nest: None,
             });
         }
-        let op = self.op()?;
+        let cmp = self.cmp()?;
         self.ws();
         let value = self.quoted()?;
         Ok(Pred {
             field,
-            op,
+            cmp,
             values: vec![value],
             nest: None,
         })

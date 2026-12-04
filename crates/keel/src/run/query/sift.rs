@@ -75,8 +75,8 @@ pub fn shape(tree: &Tree) -> String {
 pub(crate) fn shaped(out: &mut String, pred: &Pred) {
     out.push_str(pred.field());
     out.push(' ');
-    out.push_str(mark(pred.op()));
-    if pred.op() != Op::Some {
+    out.push_str(mark(pred.cmp()));
+    if pred.cmp() != Cmp::Some {
         return;
     }
     out.push_str(" (");
@@ -89,11 +89,11 @@ pub(crate) fn shaped(out: &mut String, pred: &Pred) {
 pub(crate) fn spell(out: &mut String, pred: &Pred) {
     out.push_str(pred.field());
     out.push(' ');
-    if pred.op() == Op::Null {
+    if pred.cmp() == Cmp::Null {
         out.push_str("is null");
         return;
     }
-    if pred.op() == Op::In {
+    if pred.cmp() == Cmp::In {
         out.push_str("in (");
         for (i, value) in pred.values().iter().enumerate() {
             if i > 0 {
@@ -106,13 +106,13 @@ pub(crate) fn spell(out: &mut String, pred: &Pred) {
         out.push(')');
         return;
     }
-    if pred.op() == Op::Has {
+    if pred.cmp() == Cmp::Has {
         out.push_str("has \"");
         out.push_str(&escape(pred.value()));
         out.push('"');
         return;
     }
-    if pred.op() == Op::Some {
+    if pred.cmp() == Cmp::Some {
         out.push_str("some (");
         if let Some(nest) = pred.nest() {
             spell(out, nest);
@@ -120,25 +120,25 @@ pub(crate) fn spell(out: &mut String, pred: &Pred) {
         out.push(')');
         return;
     }
-    out.push_str(mark(pred.op()));
+    out.push_str(mark(pred.cmp()));
     out.push_str(" \"");
     out.push_str(&escape(pred.value()));
     out.push('"');
 }
 
-pub(crate) fn mark(op: Op) -> &'static str {
-    match op {
-        Op::Eq => "=",
-        Op::Ne => "!=",
-        Op::Lt => "<",
-        Op::Le => "<=",
-        Op::Gt => ">",
-        Op::Ge => ">=",
-        Op::In => "in",
-        Op::Like => "like",
-        Op::Null => "is null",
-        Op::Has => "has",
-        Op::Some => "some",
+pub(crate) fn mark(cmp: Cmp) -> &'static str {
+    match cmp {
+        Cmp::Eq => "=",
+        Cmp::Ne => "!=",
+        Cmp::Lt => "<",
+        Cmp::Le => "<=",
+        Cmp::Gt => ">",
+        Cmp::Ge => ">=",
+        Cmp::In => "in",
+        Cmp::Like => "like",
+        Cmp::Null => "is null",
+        Cmp::Has => "has",
+        Cmp::Some => "some",
     }
 }
 
@@ -156,58 +156,58 @@ impl Pred {
     }
 
     pub(crate) fn covers(&self, key: Option<i64>, cells: &BTreeMap<String, Cell>) -> bool {
-        if matches!(self.op(), Op::Has | Op::Some) {
+        if matches!(self.cmp(), Cmp::Has | Cmp::Some) {
             return false;
         }
         if self.field() == ddl::KEY {
-            if self.op() == Op::Null {
+            if self.cmp() == Cmp::Null {
                 return false;
             }
             return key.is_some_and(|key| self.spans(key));
         }
-        if self.op() == Op::Null {
+        if self.cmp() == Cmp::Null {
             return !cells.contains_key(self.field());
         }
         self.finds(cells)
     }
 
     fn suits(&self, got: &str) -> bool {
-        match self.op() {
-            Op::Eq => got == self.value(),
-            Op::Ne => got != self.value(),
-            Op::Lt => got < self.value(),
-            Op::Le => got <= self.value(),
-            Op::Gt => got > self.value(),
-            Op::Ge => got >= self.value(),
-            Op::In => self.values().iter().any(|want| want == got),
-            Op::Like => got.to_lowercase().contains(&self.value().to_lowercase()),
-            Op::Null | Op::Has | Op::Some => false,
+        match self.cmp() {
+            Cmp::Eq => got == self.value(),
+            Cmp::Ne => got != self.value(),
+            Cmp::Lt => got < self.value(),
+            Cmp::Le => got <= self.value(),
+            Cmp::Gt => got > self.value(),
+            Cmp::Ge => got >= self.value(),
+            Cmp::In => self.values().iter().any(|want| want == got),
+            Cmp::Like => got.to_lowercase().contains(&self.value().to_lowercase()),
+            Cmp::Null | Cmp::Has | Cmp::Some => false,
         }
     }
 
     fn flags(&self, got: bool) -> bool {
         let want = got.to_string();
-        match self.op() {
-            Op::Eq => self.value() == want,
-            Op::Ne => self.value() != want,
-            Op::In => self.values().contains(&want),
+        match self.cmp() {
+            Cmp::Eq => self.value() == want,
+            Cmp::Ne => self.value() != want,
+            Cmp::In => self.values().contains(&want),
             _ => false,
         }
     }
 
     fn spans(&self, got: i64) -> bool {
-        match self.op() {
-            Op::Eq => key(self.value()).is_ok_and(|want| want == got),
-            Op::Ne => key(self.value()).is_ok_and(|want| want != got),
-            Op::Lt => key(self.value()).is_ok_and(|want| got < want),
-            Op::Le => key(self.value()).is_ok_and(|want| got <= want),
-            Op::Gt => key(self.value()).is_ok_and(|want| got > want),
-            Op::Ge => key(self.value()).is_ok_and(|want| got >= want),
-            Op::In => self
+        match self.cmp() {
+            Cmp::Eq => key(self.value()).is_ok_and(|want| want == got),
+            Cmp::Ne => key(self.value()).is_ok_and(|want| want != got),
+            Cmp::Lt => key(self.value()).is_ok_and(|want| got < want),
+            Cmp::Le => key(self.value()).is_ok_and(|want| got <= want),
+            Cmp::Gt => key(self.value()).is_ok_and(|want| got > want),
+            Cmp::Ge => key(self.value()).is_ok_and(|want| got >= want),
+            Cmp::In => self
                 .values()
                 .iter()
                 .any(|want| key(want).is_ok_and(|n| n == got)),
-            Op::Like | Op::Null | Op::Has | Op::Some => false,
+            Cmp::Like | Cmp::Null | Cmp::Has | Cmp::Some => false,
         }
     }
 }
@@ -232,7 +232,7 @@ pub(crate) fn pass(row: &Row, preds: &[Pred]) -> bool {
 }
 
 pub(crate) fn hit(row: &Row, pred: &Pred) -> bool {
-    if matches!(pred.op(), Op::Has | Op::Some) {
+    if matches!(pred.cmp(), Cmp::Has | Cmp::Some) {
         return true;
     }
     pred.covers(Some(row.key()), row.cells())

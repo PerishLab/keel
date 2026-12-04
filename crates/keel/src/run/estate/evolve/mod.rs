@@ -7,7 +7,7 @@ use super::Change;
 use crate::adapt::Error;
 use crate::model::manifest::Manifest;
 use crate::plan::Plan;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 pub(super) struct Work<'a> {
     pub(super) plan: &'a Plan,
@@ -63,10 +63,10 @@ async fn migrate<W: Wire>(work: &Work<'_>, wire: &mut W) -> Result<(), Error> {
     wire.run(
         "INSERT INTO \"@generation\" (id, state, digest, created, retired) VALUES (?1, ?2, ?3, ?4, NULL)",
         &[
-            Val::Int(next),
-            Val::Text("candidate".into()),
-            Val::Text(requested.digest()),
-            Val::Int(crate::life::tick()),
+            Scalar::Int(next),
+            Scalar::Text("candidate".into()),
+            Scalar::Text(requested.digest()),
+            Scalar::Int(crate::life::tick()),
         ],
     )
     .await?;
@@ -92,21 +92,21 @@ async fn migrate<W: Wire>(work: &Work<'_>, wire: &mut W) -> Result<(), Error> {
     wire.run(
         "UPDATE \"@generation\" SET state = ?1, retired = ?2 WHERE id = ?3",
         &[
-            Val::Text("cleanup".into()),
-            Val::Int(crate::life::tick()),
-            Val::Int(*generation),
+            Scalar::Text("cleanup".into()),
+            Scalar::Int(crate::life::tick()),
+            Scalar::Int(*generation),
         ],
     )
     .await?;
     wire.run(
         "UPDATE \"@generation\" SET state = ?1 WHERE id = ?2",
-        &[Val::Text("active".into()), Val::Int(next)],
+        &[Scalar::Text("active".into()), Scalar::Int(next)],
     )
     .await?;
     let shape = super::catalog::Catalog(wire).shape().await?;
     wire.run(
         "UPDATE \"@estate\" SET active = ?1, shape = ?2 WHERE id = 1",
-        &[Val::Int(next), Val::Text(shape)],
+        &[Scalar::Int(next), Scalar::Text(shape)],
     )
     .await?;
     let mut rows = crate::life::Work::new(wire, plan);
@@ -145,7 +145,7 @@ async fn contract<W: Wire>(
     for path in old.iter().filter(|path| !new.contains(*path)) {
         wire.run(
             "DELETE FROM \"@pulse\" WHERE unit = ?1",
-            &[Val::Text(path.clone())],
+            &[Scalar::Text(path.clone())],
         )
         .await?;
     }

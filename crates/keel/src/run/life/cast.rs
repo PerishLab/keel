@@ -3,7 +3,7 @@ use crate::adapt::{Error, Store};
 use crate::atom;
 use crate::plan::{Edge, Slot, Unit};
 use crate::spec::Only;
-use crate::wire::Val;
+use crate::wire::Scalar;
 use std::collections::BTreeMap;
 
 pub(super) fn pluck<'a>(fields: &[(&'a str, &'a str)], name: &str) -> &'a str {
@@ -18,12 +18,12 @@ pub(super) fn worth(
     slot: &Slot,
     fields: &[(&str, &str)],
     myself: Option<(i64, &Row)>,
-) -> Result<Option<Val>, Error> {
+) -> Result<Option<Scalar>, Error> {
     if let Some(raw) = seek(fields, slot.name()) {
         return Ok(Some(slot.bind(raw)?));
     }
     let held = myself.and_then(|(_, row)| row.cells().get(slot.name()));
-    Ok(held.map(Val::from))
+    Ok(held.map(Scalar::from))
 }
 
 pub(super) fn anchor(
@@ -31,44 +31,44 @@ pub(super) fn anchor(
     fields: &[(&str, &str)],
     myself: Option<(i64, &Row)>,
     name: &str,
-) -> Result<Val, Error> {
+) -> Result<Scalar, Error> {
     if let Some(slot) = unit.fields().iter().find(|slot| slot.name() == name) {
         if let Some(raw) = seek(fields, name) {
             return slot.bind(raw);
         }
         if let Some(held) = myself.and_then(|(_, row)| row.cells().get(name)) {
-            return Ok(Val::from(held));
+            return Ok(Scalar::from(held));
         }
         if let Some(value) = slot.rule().fallback() {
             return slot.bind(value);
         }
-        return Ok(Val::Null);
+        return Ok(Scalar::Null);
     }
     if let Some(raw) = seek(fields, name) {
         if raw.is_empty() {
-            return Ok(Val::Null);
+            return Ok(Scalar::Null);
         }
         let key = raw
             .parse::<i64>()
             .map_err(|_| Error::Adapt(format!("ref {name} needs id")))?;
-        return Ok(Val::Int(key));
+        return Ok(Scalar::Int(key));
     }
     let held = myself.and_then(|(_, row)| row.cells().get(name));
-    Ok(held.map(Val::from).unwrap_or(Val::Null))
+    Ok(held.map(Scalar::from).unwrap_or(Scalar::Null))
 }
 
-impl From<&Cell> for Val {
+impl From<&Cell> for Scalar {
     fn from(cell: &Cell) -> Self {
         match cell {
-            Cell::Text(value) => Val::Text(value.clone()),
-            Cell::Int(value) => Val::Int(*value),
-            Cell::Bool(value) => Val::Int(*value as i64),
+            Cell::Text(value) => Scalar::Text(value.clone()),
+            Cell::Int(value) => Scalar::Int(*value),
+            Cell::Bool(value) => Scalar::Int(*value as i64),
         }
     }
 }
 
 impl Tie {
-    pub(super) fn read(edge: &Edge, line: &[Val]) -> Result<Tie, Error> {
+    pub(super) fn read(edge: &Edge, line: &[Scalar]) -> Result<Tie, Error> {
         let key = line[0].int();
         let left = line[1].int();
         let right = line[2].int();
@@ -94,7 +94,7 @@ impl Tie {
 }
 
 impl Row {
-    pub(super) fn read(unit: &Unit, line: &[Val]) -> Result<Row, Error> {
+    pub(super) fn read(unit: &Unit, line: &[Scalar]) -> Result<Row, Error> {
         let key = line[0].int();
         let mut cells = BTreeMap::new();
         let mut at = 1;
@@ -123,8 +123,8 @@ impl Row {
     }
 }
 
-pub(super) fn pick(slot: &Slot, cell: &Val) -> Result<Option<Cell>, Error> {
-    if *cell == Val::Null {
+pub(super) fn pick(slot: &Slot, cell: &Scalar) -> Result<Option<Cell>, Error> {
+    if *cell == Scalar::Null {
         return if slot.need() {
             Err(Error::Adapt(format!(
                 "required field {} is null",
@@ -141,7 +141,7 @@ pub(super) fn pick(slot: &Slot, cell: &Val) -> Result<Option<Cell>, Error> {
     }))
 }
 
-pub(super) fn fit(slots: &[Slot], col: &str, value: &str) -> Result<Val, Error> {
+pub(super) fn fit(slots: &[Slot], col: &str, value: &str) -> Result<Scalar, Error> {
     let slot = slots
         .iter()
         .find(|slot| slot.name() == col)

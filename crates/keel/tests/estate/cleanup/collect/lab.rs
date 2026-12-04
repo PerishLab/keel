@@ -1,7 +1,7 @@
 use keel::adapt::db::Sqlite;
 use keel::atom::string;
 use keel::config::{Collection, Estate};
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{Core, Graph, bootstrap, resource};
 use std::time::Duration;
 
@@ -87,7 +87,7 @@ impl Lab {
                     "UPDATE {} SET expires_at = ?1 WHERE id = ?2",
                     keel::ddl::seat(seat)
                 ),
-                &[Val::Int(keel::life::tick() - age), Val::Int(key)],
+                &[Scalar::Int(keel::life::tick() - age), Scalar::Int(key)],
             )
             .await
             .expect("age");
