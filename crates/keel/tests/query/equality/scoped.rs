@@ -1,6 +1,6 @@
 use crate::probe::{Tally, stand};
 use keel::atom::{int, string};
-use keel::{Graph, Op, Rank, form, resource};
+use keel::{Cmp, Graph, Rank, form, resource};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -47,7 +47,7 @@ async fn scoped() {
         )
         .await
         .expect("second");
-    let tree = form("Entry").when("target", Op::Eq, value);
+    let tree = form("Entry").when("target", Cmp::Eq, value);
     tally.materialized.store(0, Ordering::Relaxed);
     let all = core.ask(&tree).await.expect("non-global equality");
     assert_eq!(
@@ -57,10 +57,10 @@ async fn scoped() {
     assert_eq!(tally.materialized.load(Ordering::Relaxed), 2);
 
     for selected in [
-        tree.clone().when("kind", Op::Eq, "message"),
+        tree.clone().when("kind", Cmp::Eq, "message"),
         form("Entry")
-            .when("kind", Op::Eq, "message")
-            .when("target", Op::Eq, value),
+            .when("kind", Cmp::Eq, "message")
+            .when("target", Cmp::Eq, value),
     ] {
         tally.materialized.store(0, Ordering::Relaxed);
         assert_eq!(
@@ -74,7 +74,7 @@ async fn scoped() {
         assert_eq!(tally.materialized.load(Ordering::Relaxed), 1);
     }
     tally.materialized.store(0, Ordering::Relaxed);
-    let mixed = tree.clone().when("weight", Op::Gt, "1");
+    let mixed = tree.clone().when("weight", Cmp::Gt, "1");
     assert_eq!(
         core.one(&mixed)
             .await

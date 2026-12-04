@@ -14,7 +14,7 @@ async fn faces() {
     let ada = core.put("Actor", &[("login", "ada")]).await.expect("ada");
 
     let op = core.of(ada);
-    assert_eq!(op.who(), Who::Op(ada));
+    assert_eq!(op.who(), Who::Operator(ada));
     assert!(op.put("Actor", &[("login", "eve")]).await.is_err());
     assert_eq!(op.live("Actor").await.expect("live").len(), 0);
     assert_eq!(
@@ -34,7 +34,7 @@ async fn faces() {
             .await
             .expect("admit")
             .who(),
-        Who::Op(ada)
+        Who::Operator(ada)
     );
     let mut bad = HeaderMap::new();
     bad.insert("authorization", "sudo wrong".parse().expect("header"));

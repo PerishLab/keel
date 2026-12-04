@@ -3,7 +3,7 @@ use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::bind;
 use keel::ddl::Grain;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 
 struct Fail<W> {
     wire: W,
@@ -14,15 +14,15 @@ impl<W: Wire> Wire for Fail<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 
@@ -34,7 +34,7 @@ impl<W: Wire> Wire for Fail<W> {
     }
 }
 
-pub(super) async fn tables(path: &std::path::Path) -> Vec<Vec<Val>> {
+pub(super) async fn tables(path: &std::path::Path) -> Vec<Vec<Scalar>> {
     let mut wire = Sqlite::file(path).await.expect("inspect");
     wire.rows(
         "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
@@ -66,7 +66,7 @@ async fn rollback() {
     let rows = wire
         .rows(
             "SELECT value FROM \"@clock\" WHERE name = ?1",
-            &[Val::Text("generation".into())],
+            &[Scalar::Text("generation".into())],
         )
         .await
         .expect("clock");

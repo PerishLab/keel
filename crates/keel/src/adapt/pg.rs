@@ -1,7 +1,7 @@
 use crate::adapt::{Error, Store};
 use crate::ddl;
 use crate::ddl::Grain;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;
@@ -79,18 +79,18 @@ impl Wire for Postgres {
         Grain::Pg
     }
 
-    async fn run(&mut self, text: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, text: &str, args: &[Scalar]) -> Result<u64, Error> {
         let done = load(&dollar(text), args).execute(&mut self.conn).await;
         Ok(self.mark(done)?.rows_affected())
     }
 
-    async fn plant(&mut self, text: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, text: &str, args: &[Scalar]) -> Result<i64, Error> {
         let text = format!("{} RETURNING {}", dollar(text), ddl::KEY);
         let row = load(&text, args).fetch_one(&mut self.conn).await;
         self.mark(row)?.try_get::<i64, _>(0).map_err(sql)
     }
 
-    async fn rows(&mut self, text: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, text: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         let found = load(&dollar(text), args).fetch_all(&mut self.conn).await;
         let rows = self.mark(found)?;
         let mut out = Vec::new();
@@ -109,7 +109,7 @@ impl Wire for Postgres {
 
     async fn epoch(&mut self) -> Result<Option<String>, Error> {
         let rows = self.rows("SELECT pg_current_snapshot()::text", &[]).await?;
-        Ok(rows.first().and_then(|row| row.first()).map(Val::text))
+        Ok(rows.first().and_then(|row| row.first()).map(Scalar::text))
     }
 
     async fn revive(&mut self) -> Result<(), Error> {
@@ -126,20 +126,20 @@ impl Wire for Postgres {
 
 fn load(
     text: &str,
-    args: &[Val],
+    args: &[Scalar],
 ) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
     let mut query = sqlx::query::<sqlx::Postgres>(AssertSqlSafe(text.to_string()));
     for arg in args {
         query = match arg {
-            Val::Null => query.bind(Void),
-            Val::Int(value) => query.bind(*value),
-            Val::Text(value) => query.bind(value.clone()),
+            Scalar::Null => query.bind(Void),
+            Scalar::Int(value) => query.bind(*value),
+            Scalar::Text(value) => query.bind(value.clone()),
         };
     }
     query
 }
 
-fn line(row: &PgRow) -> Result<Vec<Val>, Error> {
+fn line(row: &PgRow) -> Result<Vec<Scalar>, Error> {
     let mut out = Vec::with_capacity(row.len());
     for at in 0..row.len() {
         out.push(lift(row, at)?);
@@ -147,19 +147,19 @@ fn line(row: &PgRow) -> Result<Vec<Val>, Error> {
     Ok(out)
 }
 
-fn lift(row: &PgRow, at: usize) -> Result<Val, Error> {
+fn lift(row: &PgRow, at: usize) -> Result<Scalar, Error> {
     let cell = row.try_get_raw(at).map_err(sql)?;
     if cell.is_null() {
-        return Ok(Val::Null);
+        return Ok(Scalar::Null);
     }
     match cell.type_info().name() {
-        "INT8" => row.try_get::<i64, _>(at).map(Val::Int).map_err(sql),
+        "INT8" => row.try_get::<i64, _>(at).map(Scalar::Int).map_err(sql),
         "INT4" => row
             .try_get::<i32, _>(at)
-            .map(|n| Val::Int(n as i64))
+            .map(|n| Scalar::Int(n as i64))
             .map_err(sql),
         "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => {
-            row.try_get::<String, _>(at).map(Val::Text).map_err(sql)
+            row.try_get::<String, _>(at).map(Scalar::Text).map_err(sql)
         }
         other => Err(Error::Store(Store::Fault(format!(
             "unsupported pg type {other}"

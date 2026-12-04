@@ -2,7 +2,7 @@ use crate::query::join;
 use crate::query::scan::Sink;
 use crate::{Error, Filter, Record, Store, Value};
 use keel::atom::string;
-use keel::{Op, Wire, form};
+use keel::{Cmp, Wire, form};
 use sha2::{Digest, Sha256};
 
 #[keel::resource(frozen)]
@@ -33,8 +33,8 @@ impl<W: Wire> View<'_, W> {
     async fn admit(&self, mode: &str) -> Result<usize, Error> {
         let axis = self.store.table.axis()?;
         let tree = form("Channel")
-            .when("source", Op::Eq, self.source)
-            .when("mode", Op::Eq, mode);
+            .when("source", Cmp::Eq, self.source)
+            .when("mode", Cmp::Eq, mode);
         let channel = self.store.core.of(self.operator).one(&tree).await?;
         channel.ok_or_else(|| Error::deny("column source refused"))?;
         Ok(axis)

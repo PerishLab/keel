@@ -5,7 +5,7 @@ use crate::ddl::Grain;
 use crate::life::{Ends, Row, Tie};
 use crate::plan::Plan;
 use crate::query::{self, Pack, Tree};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::sync::Arc;
 
 impl<W: Wire> Core<W> {
@@ -150,7 +150,7 @@ impl<W: Wire> Core<W> {
                 seat.wire
                     .rows(
                         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                        &[Val::Text(table)],
+                        &[Scalar::Text(table)],
                     )
                     .await?
             }
@@ -158,7 +158,7 @@ impl<W: Wire> Core<W> {
                 seat.wire
                     .rows(
                         "SELECT 1 FROM information_schema.tables WHERE table_name = ?1",
-                        &[Val::Text(table)],
+                        &[Scalar::Text(table)],
                     )
                     .await?
             }
@@ -182,7 +182,7 @@ impl<W: Wire> Core<W> {
                     .wire
                     .rows(
                         "SELECT column_name FROM information_schema.columns WHERE table_name = ?1 ORDER BY ordinal_position",
-                        &[Val::Text(table)],
+                        &[Scalar::Text(table)],
                     )
                     .await?;
                 Ok(rows.into_iter().map(|line| line[0].text()).collect())
@@ -233,7 +233,7 @@ impl<W: Wire> Core<W> {
     pub fn of(&self, operator: i64) -> Face<'_, W> {
         Face {
             core: self,
-            who: Who::Op(operator),
+            who: Who::Operator(operator),
         }
     }
 

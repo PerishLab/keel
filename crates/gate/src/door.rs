@@ -1,7 +1,7 @@
 use crate::*;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
-use keel::{Op, Wire, form};
+use keel::{Cmp, Wire, form};
 use serde_json::{Map, Value, json};
 
 impl<W: Wire + 'static> Gate<W> {
@@ -37,7 +37,7 @@ impl<W: Wire + 'static> Gate<W> {
             .and_then(Value::as_str)
             .ok_or(Deny::misfit())?;
         let face = self.core.of(self.svc);
-        let ask = form("Token").when("hash", Op::Eq, &digest(token));
+        let ask = form("Token").when("hash", Cmp::Eq, &digest(token));
         let held = face.one(&ask).await.map_err(Deny::from)?;
         let Some(key) = held.and_then(|row| row.int("actor")) else {
             return Err(Deny {

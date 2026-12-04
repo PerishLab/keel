@@ -3,7 +3,7 @@ use keel::adapt::db::Sqlite;
 use keel::atom::string;
 use keel::ddl::Grain;
 use keel::resource;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{Core, Ends, Graph};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,17 +66,17 @@ impl<W: Wire> Wire for Count<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.seen.fetch_add(1, Ordering::SeqCst);
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.seen.fetch_add(1, Ordering::SeqCst);
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.seen.fetch_add(1, Ordering::SeqCst);
         self.wire.rows(sql, args).await
     }

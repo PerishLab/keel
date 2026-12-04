@@ -1,5 +1,5 @@
 use keel::adapt::Error;
-use keel::{Core, Graph, Op, Row, Tree, Wire, form};
+use keel::{Cmp, Core, Graph, Row, Tree, Wire, form};
 use std::fmt::Write;
 
 pub(crate) const PARCEL: &str = "Parcel";
@@ -104,7 +104,7 @@ pub(crate) async fn prefix<W: Wire>(core: &Core<W>, address: &str) -> Result<Str
 }
 
 pub(crate) fn by(unit: &str, field: &str, value: &str) -> Tree {
-    form(unit).when(field, Op::Eq, value)
+    form(unit).when(field, Cmp::Eq, value)
 }
 
 pub(crate) fn nonce() -> Result<String, Error> {

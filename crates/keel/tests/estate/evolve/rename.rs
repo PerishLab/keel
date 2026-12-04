@@ -2,7 +2,7 @@ use keel::adapt::db::Sqlite;
 use keel::atom::Kind;
 use keel::bond;
 use keel::spec::{Only, Spec};
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{Graph, bind};
 use std::path::Path;
 
@@ -19,7 +19,7 @@ pub(super) fn graph(name: &str) -> Graph {
     graph
 }
 
-pub(super) async fn rows(path: &Path, table: &str) -> Vec<Vec<Val>> {
+pub(super) async fn rows(path: &Path, table: &str) -> Vec<Vec<Scalar>> {
     Sqlite::file(path).await.expect("wire").rows(
         &format!("SELECT id, value, note, root_id, expires_at, created_at, updated_at FROM \"{table}\" ORDER BY id"), &[]
     ).await.expect("rows")
@@ -83,7 +83,7 @@ async fn preserves() {
         wire.rows("SELECT COUNT(*) FROM \"@generation\"", &[])
             .await
             .expect("generations"),
-        vec![vec![Val::Int(2)]]
+        vec![vec![Scalar::Int(2)]]
     );
 }
 

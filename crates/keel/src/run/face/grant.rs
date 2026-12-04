@@ -58,7 +58,7 @@ impl<W: Wire> Tx<'_, W> {
         cells: &BTreeMap<String, Cell>,
     ) -> Result<(), Error> {
         let who = match self.who {
-            Who::Op(op) => op,
+            Who::Operator(op) => op,
             Who::Anon if self.core.identity() == Some(unit) => key,
             _ => return Ok(()),
         };

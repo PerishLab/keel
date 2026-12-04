@@ -1,19 +1,19 @@
 use super::world::*;
 use keel::adapt::db::Sqlite;
 use keel::config::{Estate, Retain};
-use keel::estate::{Hook, Purge};
+use keel::estate::{Cull, Hook};
 use keel::wire::Wire;
 use keel::{Ends, bind};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 struct Capture {
-    seen: Arc<Mutex<Vec<Purge>>>,
+    seen: Arc<Mutex<Vec<Cull>>>,
     fail: bool,
 }
 
 impl Hook for Capture {
-    async fn purge(&mut self, event: Purge) -> Result<(), String> {
+    async fn purge(&mut self, event: Cull) -> Result<(), String> {
         self.seen.lock().expect("capture").push(event);
         if self.fail {
             return Err("injected derivative failure".into());
@@ -28,7 +28,7 @@ fn immediate() -> Estate {
     estate
 }
 
-fn capture(fail: bool) -> (Capture, Arc<Mutex<Vec<Purge>>>) {
+fn capture(fail: bool) -> (Capture, Arc<Mutex<Vec<Cull>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     (
         Capture {

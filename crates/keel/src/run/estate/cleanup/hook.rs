@@ -7,13 +7,13 @@ pub struct Gone {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Purge {
+pub struct Cull {
     generation: i64,
     gone: Vec<Gone>,
 }
 
 pub trait Hook: Send {
-    fn purge(&mut self, event: Purge) -> impl Future<Output = Result<(), String>> + Send;
+    fn purge(&mut self, event: Cull) -> impl Future<Output = Result<(), String>> + Send;
 
     fn collect(&mut self, gone: Vec<Gone>) -> impl Future<Output = Result<(), String>> + Send {
         async {
@@ -37,7 +37,7 @@ impl Gone {
     }
 }
 
-impl Purge {
+impl Cull {
     pub(crate) fn new(generation: i64, gone: Vec<Gone>) -> Self {
         Self { generation, gone }
     }
@@ -52,7 +52,7 @@ impl Purge {
 }
 
 impl Hook for () {
-    async fn purge(&mut self, event: Purge) -> Result<(), String> {
+    async fn purge(&mut self, event: Cull) -> Result<(), String> {
         drop(event);
         Ok(())
     }

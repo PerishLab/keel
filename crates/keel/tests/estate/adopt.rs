@@ -3,7 +3,7 @@ use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::ddl::Grain;
 use keel::estate::Fault;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{Ends, bind};
 
 struct Fail<W> {
@@ -15,15 +15,15 @@ impl<W: Wire> Wire for Fail<W> {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.wire.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.wire.rows(sql, args).await
     }
 

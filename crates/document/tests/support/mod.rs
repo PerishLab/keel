@@ -2,7 +2,7 @@
 
 use keel::adapt::db::Sqlite;
 use keel::ddl::Grain;
-use keel::{Core, Graph, Val, Wire, bind, bootstrap};
+use keel::{Core, Graph, Scalar, Wire, bind, bootstrap};
 use keel_document::{Collection, Model, Shape};
 use radicula_document::{Document, Operation, Path};
 use std::path::Path as Directory;
@@ -65,15 +65,19 @@ impl Wire for Counting {
         self.inner.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, keel::adapt::Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, keel::adapt::Error> {
         self.inner.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, keel::adapt::Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, keel::adapt::Error> {
         self.inner.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, keel::adapt::Error> {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        args: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, keel::adapt::Error> {
         self.counts.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.rows(sql, args).await
     }

@@ -18,8 +18,8 @@ async fn drift() {
     );
 }
 
+mod adopt;
 mod layout;
-mod legacy;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

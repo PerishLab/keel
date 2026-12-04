@@ -9,7 +9,7 @@ pub enum Slice {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Op {
+pub enum Cmp {
     Eq,
     Ne,
     Lt,
@@ -32,7 +32,7 @@ pub enum Rank {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Pred {
     field: String,
-    op: Op,
+    cmp: Cmp,
     values: Vec<String>,
     nest: Option<Box<Pred>>,
 }
@@ -42,8 +42,8 @@ impl Pred {
         &self.field
     }
 
-    pub fn op(&self) -> Op {
-        self.op
+    pub fn cmp(&self) -> Cmp {
+        self.cmp
     }
 
     pub fn value(&self) -> &str {
@@ -88,10 +88,10 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn when(mut self, field: &str, op: Op, value: &str) -> Self {
+    pub fn when(mut self, field: &str, cmp: Cmp, value: &str) -> Self {
         self.preds.push(Pred {
             field: field.to_string(),
-            op,
+            cmp,
             values: vec![value.to_string()],
             nest: None,
         });
@@ -101,7 +101,7 @@ impl Tree {
     pub fn any(mut self, field: &str, values: &[&str]) -> Self {
         self.preds.push(Pred {
             field: field.to_string(),
-            op: Op::In,
+            cmp: Cmp::In,
             values: values.iter().map(|value| value.to_string()).collect(),
             nest: None,
         });
@@ -111,7 +111,7 @@ impl Tree {
     pub fn missing(mut self, field: &str) -> Self {
         self.preds.push(Pred {
             field: field.to_string(),
-            op: Op::Null,
+            cmp: Cmp::Null,
             values: Vec::new(),
             nest: None,
         });

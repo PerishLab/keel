@@ -2,7 +2,7 @@ use crate::adapt::Error;
 use crate::bond;
 use crate::model::manifest::Manifest;
 use crate::plan::{Plan, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::collections::BTreeMap;
 
 pub(crate) struct Policy<'a> {
@@ -53,10 +53,10 @@ async fn stamp<W: Wire>(
     wire.run(
         "INSERT INTO \"@generation\" (id, state, digest, created, retired) VALUES (?1, ?2, ?3, ?4, NULL)",
         &[
-            Val::Int(generation),
-            Val::Text("active".into()),
-            Val::Text(manifest.digest()),
-            Val::Int(crate::life::tick()),
+            Scalar::Int(generation),
+            Scalar::Text("active".into()),
+            Scalar::Text(manifest.digest()),
+            Scalar::Int(crate::life::tick()),
         ],
     )
     .await?;
@@ -68,10 +68,10 @@ async fn stamp<W: Wire>(
     wire.run(
         "INSERT INTO \"@estate\" (id, format, active, shape) VALUES (?1, ?2, ?3, ?4)",
         &[
-            Val::Int(1),
-            Val::Int(super::catalog::FORMAT),
-            Val::Int(generation),
-            Val::Text(shape),
+            Scalar::Int(1),
+            Scalar::Int(super::catalog::FORMAT),
+            Scalar::Int(generation),
+            Scalar::Text(shape),
         ],
     )
     .await?;

@@ -1,7 +1,7 @@
 use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::estate::Fault;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use keel::{bind, bootstrap};
 
 #[path = "../support/mod.rs"]
@@ -14,7 +14,7 @@ mod cycles;
 mod evolve;
 mod fail;
 mod hook;
-mod optional;
+mod omit;
 mod world;
 use world::*;
 
@@ -145,7 +145,7 @@ async fn race() {
         .rows("SELECT COUNT(*) FROM \"@generation\"", &[])
         .await
         .expect("generation");
-    assert_eq!(rows[0][0], Val::Int(1));
+    assert_eq!(rows[0][0], Scalar::Int(1));
     drop(wire);
     clean(&path);
 }
@@ -226,7 +226,7 @@ async fn unknown() {
     let mut wire = Sqlite::file(&path).await.expect("mutate");
     wire.run(
         "UPDATE \"@unit\" SET name = ?1",
-        &[Val::Text("Other".into())],
+        &[Scalar::Text("Other".into())],
     )
     .await
     .expect("mutate");

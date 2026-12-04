@@ -167,18 +167,18 @@ impl Plan {
 }
 
 impl Slot {
-    pub(crate) fn bind(&self, value: &str) -> Result<crate::wire::Val, crate::adapt::Error> {
+    pub(crate) fn bind(&self, value: &str) -> Result<crate::wire::Scalar, crate::adapt::Error> {
         self.rule.check(self.kind, value)?;
-        use crate::wire::Val;
+        use crate::wire::Scalar;
         match self.kind {
-            atom::Kind::Text | atom::Kind::Link => Ok(Val::Text(value.into())),
+            atom::Kind::Text | atom::Kind::Link => Ok(Scalar::Text(value.into())),
             atom::Kind::Int => value
                 .parse::<i64>()
-                .map(Val::Int)
+                .map(Scalar::Int)
                 .map_err(|_| crate::adapt::Error::Adapt(format!("field {} needs int", self.name))),
             atom::Kind::Bool => match value {
-                "true" => Ok(Val::Int(1)),
-                "false" => Ok(Val::Int(0)),
+                "true" => Ok(Scalar::Int(1)),
+                "false" => Ok(Scalar::Int(0)),
                 _ => Err(crate::adapt::Error::Adapt(format!(
                     "field {} needs bool",
                     self.name
@@ -263,6 +263,6 @@ impl Reign {
 mod closure;
 pub(crate) mod meta;
 mod mode;
-mod optional;
+mod need;
 mod scope;
 mod unit;

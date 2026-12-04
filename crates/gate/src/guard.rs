@@ -4,7 +4,7 @@ use axum::http::HeaderMap;
 use axum::middleware::Next;
 use axum::response::Response;
 use keel::Wire;
-use keel::{Op, Operator, form};
+use keel::{Cmp, Operator, form};
 
 pub(crate) async fn pass<W: Wire + 'static>(
     State(gate): State<Gate<W>>,
@@ -28,11 +28,11 @@ pub(crate) async fn whom<W: Wire>(gate: &Gate<W>, headers: &HeaderMap) -> Option
 pub(crate) async fn resolve<W: Wire>(gate: &Gate<W>, headers: &HeaderMap) -> Option<i64> {
     let face = gate.core.of(gate.svc);
     if let Some(token) = bearer(headers) {
-        let ask = form("Token").when("hash", Op::Eq, &digest(&token));
+        let ask = form("Token").when("hash", Cmp::Eq, &digest(&token));
         return face.one(&ask).await.ok()??.int("actor");
     }
     let sid = crumb(headers)?;
-    let ask = form("Session").when("hash", Op::Eq, &digest(&sid));
+    let ask = form("Session").when("hash", Cmp::Eq, &digest(&sid));
     face.one(&ask).await.ok()??.int("actor")
 }
 
@@ -43,7 +43,7 @@ pub(crate) async fn barred<W: Wire>(gate: &Gate<W>, key: i64) -> bool {
     let Some(whom) = gate.core.identity() else {
         return false;
     };
-    let ask = form(whom).when("id", Op::Eq, &key.to_string());
+    let ask = form(whom).when("id", Cmp::Eq, &key.to_string());
     let Ok(held) = gate.core.of(gate.svc).one(&ask).await else {
         return false;
     };

@@ -1,9 +1,9 @@
 use crate::adapt::Error;
 use crate::ddl::Grain;
 use crate::model::manifest::{Atom, Bond, Edge, Field, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
-struct Pair<'a> {
+struct Sides<'a> {
     active: &'a Edge,
     requested: &'a Edge,
 }
@@ -50,7 +50,7 @@ pub(super) async fn run<W: Wire>(
             };
             bond(
                 prior,
-                Pair {
+                Sides {
                     active: old,
                     requested: edge,
                 },
@@ -131,7 +131,7 @@ async fn unit<W: Wire>(
 
 async fn bond<W: Wire>(
     owner: &Unit,
-    pair: Pair<'_>,
+    pair: Sides<'_>,
     stage: Stage,
     wire: &mut W,
 ) -> Result<(), Error> {
@@ -252,7 +252,7 @@ async fn transfer<W: Wire>(wire: &mut W, sheet: &Sheet) -> Result<(), Error> {
     let args = if sheet.retain {
         Vec::new()
     } else {
-        vec![Val::Int(crate::life::tick())]
+        vec![Scalar::Int(crate::life::tick())]
     };
     wire.run(&text, &args).await?;
     Ok(())

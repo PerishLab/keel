@@ -1,17 +1,25 @@
 use super::*;
 
-fn expected(left: &[(u64, Value)], right: &[(u64, Value)], mode: join::Mode) -> Vec<Pair> {
+fn expected(left: &[(u64, Value)], right: &[(u64, Value)], mode: join::Mode) -> Vec<Joined> {
     let mut result = Vec::new();
     for (id, key) in left {
         let mut matches = 0;
         for (other, candidate) in right {
             if !matches!(key, Value::Null) && key == candidate {
-                result.push((*id, Some(*other), true));
+                result.push(Joined {
+                    left: *id,
+                    right: Some(*other),
+                    present: true,
+                });
                 matches += 1;
             }
         }
         if matches == 0 && mode == join::Mode::Left {
-            result.push((*id, None, false));
+            result.push(Joined {
+                left: *id,
+                right: None,
+                present: false,
+            });
         }
     }
     result.sort();
@@ -194,11 +202,31 @@ async fn historical() {
         .await
         .unwrap();
     let expected = vec![
-        (1, None, false),
-        (2, None, false),
-        (3, Some(20), true),
-        (3, Some(21), true),
-        (4, None, false),
+        Joined {
+            left: 1,
+            right: None,
+            present: false,
+        },
+        Joined {
+            left: 2,
+            right: None,
+            present: false,
+        },
+        Joined {
+            left: 3,
+            right: Some(20),
+            present: true,
+        },
+        Joined {
+            left: 3,
+            right: Some(21),
+            present: true,
+        },
+        Joined {
+            left: 4,
+            right: None,
+            present: false,
+        },
     ];
     let (found, stats) = read(&store, &query()).await;
     assert_eq!(found, expected);

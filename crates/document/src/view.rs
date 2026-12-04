@@ -1,7 +1,7 @@
 use crate::carrier::nonce;
 use crate::manifest::{DOCUMENT, REVISION};
 use crate::{Error, Head, Record, Store};
-use keel::{Face, Op, Row, Tx, Wire, form};
+use keel::{Cmp, Face, Row, Tx, Wire, form};
 use radicula_document::{Document, Operation};
 
 pub struct View<'a, W: Wire> {
@@ -93,9 +93,9 @@ impl<W: Wire> View<'_, W> {
 
     fn anchor(&self, collection: &str, id: i64) -> keel::query::Tree {
         form(DOCUMENT)
-            .when("id", Op::Eq, &id.to_string())
-            .when("store", Op::Eq, &self.store.binding.root.to_string())
-            .when("collection", Op::Eq, collection)
+            .when("id", Cmp::Eq, &id.to_string())
+            .when("store", Cmp::Eq, &self.store.binding.root.to_string())
+            .when("collection", Cmp::Eq, collection)
     }
 
     async fn row(&self, tx: &mut Tx<'_, W>, collection: &str, id: i64) -> Result<Row, Error> {

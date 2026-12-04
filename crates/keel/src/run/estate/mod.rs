@@ -13,7 +13,7 @@ mod projection;
 mod tables;
 
 pub(crate) use catalog::{Catalog, bootstrap, custody};
-pub use cleanup::{Gone, Hook, Purge};
+pub use cleanup::{Cull, Gone, Hook};
 pub(crate) use clock::next;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

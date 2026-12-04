@@ -3,7 +3,7 @@ use keel::adapt::Error;
 use keel::adapt::db::Sqlite;
 use keel::bind;
 use keel::ddl::Grain;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 
 struct Fail(Sqlite);
 
@@ -12,15 +12,15 @@ impl Wire for Fail {
         self.0.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.0.run(sql, args).await
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.0.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.0.rows(sql, args).await
     }
 
@@ -56,13 +56,13 @@ async fn atomic() {
         )
         .await
         .expect("clocks"),
-        vec![vec![Val::Text("unit:root:old".into()), Val::Int(3)]]
+        vec![vec![Scalar::Text("unit:root:old".into()), Scalar::Int(3)]]
     );
     assert_eq!(
         wire.rows("SELECT COUNT(*) FROM \"@generation\"", &[])
             .await
             .expect("generations"),
-        vec![vec![Val::Int(1)]]
+        vec![vec![Scalar::Int(1)]]
     );
     drop(wire);
     let core = bind(graph("New"), Sqlite::file(&path).await.expect("wire"))

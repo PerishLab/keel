@@ -104,21 +104,21 @@ impl<'a> Scan<'a> {
         Ok(n)
     }
 
-    pub(crate) fn op(&mut self) -> Result<Op, Error> {
+    pub(crate) fn cmp(&mut self) -> Result<Cmp, Error> {
         self.ws();
         let rest = self.rest();
         let (op, n) = if rest.starts_with("!=") {
-            (Op::Ne, 2)
+            (Cmp::Ne, 2)
         } else if rest.starts_with("<=") {
-            (Op::Le, 2)
+            (Cmp::Le, 2)
         } else if rest.starts_with(">=") {
-            (Op::Ge, 2)
+            (Cmp::Ge, 2)
         } else if rest.starts_with('<') {
-            (Op::Lt, 1)
+            (Cmp::Lt, 1)
         } else if rest.starts_with('>') {
-            (Op::Gt, 1)
+            (Cmp::Gt, 1)
         } else if rest.starts_with('=') {
-            (Op::Eq, 1)
+            (Cmp::Eq, 1)
         } else {
             return Err(Error::Adapt("expected op".into()));
         };

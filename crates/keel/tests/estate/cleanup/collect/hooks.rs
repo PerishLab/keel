@@ -1,7 +1,7 @@
 use super::lab::{Lab, graph, policy};
 use keel::adapt::db::Sqlite;
 use keel::config::Estate;
-use keel::estate::{Gone, Hook, Purge};
+use keel::estate::{Cull, Gone, Hook};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ struct Capture {
 }
 
 impl Hook for Capture {
-    async fn purge(&mut self, _: Purge) -> Result<(), String> {
+    async fn purge(&mut self, _: Cull) -> Result<(), String> {
         Ok(())
     }
 

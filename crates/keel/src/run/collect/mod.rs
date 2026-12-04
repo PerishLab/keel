@@ -2,7 +2,7 @@ use crate::adapt::Error;
 use crate::estate::Gone;
 use crate::model::manifest::Manifest;
 use crate::plan::Plan;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 mod tables;
 
@@ -32,7 +32,7 @@ pub(crate) async fn run<W: Wire>(work: Work<'_>, wire: &mut W) -> Result<Vec<Gon
         "SELECT c.id FROM {} AS c WHERE {} ORDER BY c.id LIMIT {}{lock}",
         work.table.place, work.table.test, work.limit
     );
-    let rows = wire.rows(&text, &[Val::Int(work.cutoff)]).await?;
+    let rows = wire.rows(&text, &[Scalar::Int(work.cutoff)]).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -43,7 +43,7 @@ pub(crate) async fn run<W: Wire>(work: Work<'_>, wire: &mut W) -> Result<Vec<Gon
     if current.len() != 1 || current[0][0].text() != work.digest {
         return Err(Error::Adapt("collection model changed".into()));
     }
-    let mut args = vec![Val::Int(work.cutoff)];
+    let mut args = vec![Scalar::Int(work.cutoff)];
     args.extend(rows.into_iter().map(|row| row[0].clone()));
     let marks = (2..=args.len())
         .map(|i| format!("?{i}"))

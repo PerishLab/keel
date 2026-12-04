@@ -2,7 +2,7 @@ use crate::adapt::Error;
 use crate::ddl::Grain;
 use crate::model::manifest::Manifest;
 use crate::plan::Plan;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 const TABLE: &str = "@estate";
 const CLOCK: &str = "@clock";
@@ -19,14 +19,14 @@ impl<W: Wire> Catalog<'_, W> {
         Grain::Lite => {
             wire.rows(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                &[Val::Text(TABLE.into())],
+                &[Scalar::Text(TABLE.into())],
             )
             .await?
         }
         Grain::Pg => {
             wire.rows(
                 "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?1",
-                &[Val::Text(TABLE.into())],
+                &[Scalar::Text(TABLE.into())],
             )
             .await?
         }
@@ -70,7 +70,7 @@ impl<W: Wire> Catalog<'_, W> {
         Ok(frame(&self.rows().await?))
     }
 
-    pub(super) async fn rows(&mut self) -> Result<Vec<Vec<Val>>, Error> {
+    pub(super) async fn rows(&mut self) -> Result<Vec<Vec<Scalar>>, Error> {
         let wire = &mut *self.0;
         let rows = match wire.grain() {
         Grain::Lite => {
@@ -173,10 +173,10 @@ async fn seed<W: Wire>(
     wire.run(
         "INSERT INTO \"@generation\" (id, state, digest, created, retired) VALUES (?1, ?2, ?3, ?4, NULL)",
         &[
-            Val::Int(generation),
-            Val::Text("active".into()),
-            Val::Text(manifest.digest()),
-            Val::Int(crate::life::tick()),
+            Scalar::Int(generation),
+            Scalar::Text("active".into()),
+            Scalar::Text(manifest.digest()),
+            Scalar::Int(crate::life::tick()),
         ],
     )
     .await?;
@@ -187,17 +187,17 @@ async fn seed<W: Wire>(
     wire.run(
         "INSERT INTO \"@estate\" (id, format, active, shape) VALUES (?1, ?2, ?3, ?4)",
         &[
-            Val::Int(1),
-            Val::Int(FORMAT),
-            Val::Int(generation),
-            Val::Text(sealed),
+            Scalar::Int(1),
+            Scalar::Int(FORMAT),
+            Scalar::Int(generation),
+            Scalar::Text(sealed),
         ],
     )
     .await?;
     Ok(())
 }
 
-pub(super) fn frame(rows: &[Vec<Val>]) -> String {
+pub(super) fn frame(rows: &[Vec<Scalar>]) -> String {
     let mut out = String::new();
     for row in rows {
         out.push('r');
@@ -205,9 +205,9 @@ pub(super) fn frame(rows: &[Vec<Val>]) -> String {
         out.push(':');
         for cell in row {
             let (tag, text) = match cell {
-                Val::Null => ('n', String::new()),
-                Val::Int(value) => ('i', value.to_string()),
-                Val::Text(value) => ('s', value.clone()),
+                Scalar::Null => ('n', String::new()),
+                Scalar::Int(value) => ('i', value.to_string()),
+                Scalar::Text(value) => ('s', value.clone()),
             };
             out.push(tag);
             out.push_str(&text.len().to_string());

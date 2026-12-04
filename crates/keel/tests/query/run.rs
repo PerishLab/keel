@@ -2,7 +2,7 @@ use crate::world::*;
 use keel::Graph;
 use keel::adapt::db::Sqlite;
 use keel::life::{Cell, Ends};
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 
 #[tokio::test]
 async fn run() {
@@ -232,7 +232,7 @@ async fn ended() {
     let mut wire = Sqlite::file(&path).await.expect("plant");
     wire.run(
         "UPDATE \"class\" SET expires_at = ?1 WHERE id = ?2",
-        &[Val::Int(1), Val::Int(math)],
+        &[Scalar::Int(1), Scalar::Int(math)],
     )
     .await
     .expect("end the target beneath its tie");

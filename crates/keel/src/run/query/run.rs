@@ -3,7 +3,7 @@ use crate::adapt::Error;
 use crate::ddl;
 use crate::life::{Cell, Row, Tie, Work};
 use crate::plan::{Edge, Plan, Unit};
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use std::collections::BTreeMap;
 
 pub async fn run<W: Wire>(
@@ -57,26 +57,26 @@ pub async fn run<W: Wire>(
 fn point(tree: &Tree) -> Result<Option<i64>, Error> {
     tree.preds()
         .iter()
-        .find(|pred| pred.field() == ddl::KEY && pred.op() == Op::Eq)
+        .find(|pred| pred.field() == ddl::KEY && pred.cmp() == Cmp::Eq)
         .map(|pred| key(pred.value()))
         .transpose()
 }
 
-fn equal(unit: &Unit, tree: &Tree) -> Vec<(String, Val)> {
+fn equal(unit: &Unit, tree: &Tree) -> Vec<(String, Scalar)> {
     tree.preds()
         .iter()
-        .filter(|pred| pred.op() == Op::Eq)
+        .filter(|pred| pred.cmp() == Cmp::Eq)
         .filter_map(|pred| {
             let column = unit.column(pred.field()).ok()?;
             if unit.refs().any(|edge| edge.name() == pred.field()) {
                 return key(pred.value())
                     .ok()
-                    .map(|value| (column, Val::Int(value)));
+                    .map(|value| (column, Scalar::Int(value)));
             }
             unit.fields()
                 .iter()
                 .find(|slot| slot.name() == pred.field() && slot.kind() == crate::atom::Kind::Text)
-                .map(|_| (column, Val::Text(pred.value().to_string())))
+                .map(|_| (column, Scalar::Text(pred.value().to_string())))
         })
         .collect()
 }
@@ -115,9 +115,9 @@ impl<W: Wire> Sweep<'_, '_, W> {
 
     pub(crate) async fn hold(&mut self, rows: &mut Vec<Row>, preds: &[Pred]) -> Result<(), Error> {
         for pred in preds {
-            match pred.op() {
-                Op::Has => self.has(rows, pred).await?,
-                Op::Some => self.some(rows, pred).await?,
+            match pred.cmp() {
+                Cmp::Has => self.has(rows, pred).await?,
+                Cmp::Some => self.some(rows, pred).await?,
                 _ => {}
             }
         }

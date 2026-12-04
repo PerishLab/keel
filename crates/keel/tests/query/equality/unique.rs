@@ -1,6 +1,6 @@
 use crate::probe::{Org, Tally, stand};
 use keel::atom::string;
-use keel::{Graph, Op, form, resource};
+use keel::{Cmp, Graph, form, resource};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -35,7 +35,7 @@ async fn optional() {
         .expect("empty");
     tally.materialized.store(0, Ordering::Relaxed);
     assert_eq!(
-        core.one(&form("Slip").when("tag", Op::Eq, ""))
+        core.one(&form("Slip").when("tag", Cmp::Eq, ""))
             .await
             .expect("empty query")
             .expect("row")
@@ -44,7 +44,7 @@ async fn optional() {
     );
     assert_eq!(tally.materialized.load(Ordering::Relaxed), 1);
     let null = core
-        .ask(&form("Slip").when("tag", Op::Null, ""))
+        .ask(&form("Slip").when("tag", Cmp::Null, ""))
         .await
         .expect("null query");
     assert_eq!(null.rows().len(), 1);
@@ -70,7 +70,7 @@ async fn exact() {
         .put("Ticket", &[("tag", value), ("name", "selected")])
         .await
         .expect("selected");
-    let tree = form("Ticket").when("tag", Op::Eq, value);
+    let tree = form("Ticket").when("tag", Cmp::Eq, value);
     tally.materialized.store(0, Ordering::Relaxed);
     assert_eq!(
         core.one(&tree).await.expect("unique").expect("row").key(),
@@ -80,7 +80,7 @@ async fn exact() {
 
     tally.materialized.store(0, Ordering::Relaxed);
     assert!(
-        core.one(&tree.clone().when("name", Op::Eq, "other"))
+        core.one(&tree.clone().when("name", Cmp::Eq, "other"))
             .await
             .expect("mixed")
             .is_none()
@@ -102,7 +102,7 @@ async fn exact() {
     );
     tally.materialized.store(0, Ordering::Relaxed);
     assert!(
-        core.one(&form("Ticket").when("tag", Op::Eq, "é' OR 1=1 --"))
+        core.one(&form("Ticket").when("tag", Cmp::Eq, "é' OR 1=1 --"))
             .await
             .expect("case")
             .is_none()
@@ -130,8 +130,8 @@ async fn authority() {
     core.put("Ticket", &[("tag", "hidden"), ("name", "shared")])
         .await
         .expect("hidden");
-    let open = form("Ticket").when("tag", Op::Eq, "visible");
-    let closed = form("Ticket").when("tag", Op::Eq, "hidden");
+    let open = form("Ticket").when("tag", Cmp::Eq, "visible");
+    let closed = form("Ticket").when("tag", Cmp::Eq, "hidden");
     assert!(core.one(&closed).await.expect("possession").is_some());
     assert!(core.of(1).one(&open).await.expect("no grant").is_none());
     let grant = core

@@ -2,7 +2,7 @@ use super::{Change, Check, Fault};
 use crate::adapt::Error;
 use crate::model::manifest::{Atom, Bond, Limit, Manifest, Rule, Unit};
 use crate::plan::Plan;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 
 pub(super) struct Scope<'a> {
     pub(super) change: &'a Change,
@@ -155,7 +155,9 @@ impl Seat<'_> {
             crate::ddl::EXPIRES,
             crate::ddl::EXPIRES
         );
-        let rows = wire.rows(&text, &[Val::Int(crate::life::tick())]).await?;
+        let rows = wire
+            .rows(&text, &[Scalar::Int(crate::life::tick())])
+            .await?;
         Ok(rows
             .iter()
             .all(|row| valid(&row[0], old.kind, new.kind, &new.rule)))
@@ -171,8 +173,8 @@ impl Seat<'_> {
             .rows(
                 &text,
                 &[
-                    Val::Text(format!("{} %", self.active.name)),
-                    Val::Int(crate::life::tick()),
+                    Scalar::Text(format!("{} %", self.active.name)),
+                    Scalar::Int(crate::life::tick()),
                 ],
             )
             .await?;
@@ -180,8 +182,8 @@ impl Seat<'_> {
     }
 }
 
-fn valid(value: &Val, active: Atom, requested: Atom, rule: &Rule) -> bool {
-    if *value == Val::Null {
+fn valid(value: &Scalar, active: Atom, requested: Atom, rule: &Rule) -> bool {
+    if *value == Scalar::Null {
         return true;
     }
     let value = match (active, requested) {
@@ -239,7 +241,10 @@ async fn grants<W: Wire>(plan: &Plan, wire: &mut W) -> Result<(), Error> {
         crate::ddl::EXPIRES,
         crate::ddl::EXPIRES
     );
-    for row in wire.rows(&text, &[Val::Int(crate::life::tick())]).await? {
+    for row in wire
+        .rows(&text, &[Scalar::Int(crate::life::tick())])
+        .await?
+    {
         let cells = [
             ("who", row[0].text()),
             ("verb", row[1].text()),
@@ -289,7 +294,7 @@ async fn absent<W: Wire>(wire: &mut W, table: &str, extra: Option<&str>) -> Resu
         crate::ddl::EXPIRES
     );
     Ok(wire
-        .rows(&text, &[Val::Int(crate::life::tick())])
+        .rows(&text, &[Scalar::Int(crate::life::tick())])
         .await?
         .is_empty())
 }

@@ -95,7 +95,7 @@ pub(crate) fn scope(unit: Option<&str>, value: &str) -> Result<(), Error> {
         let plain = tree
             .preds()
             .iter()
-            .all(|p| !matches!(p.op(), query::Op::Has | query::Op::Some));
+            .all(|p| !matches!(p.cmp(), query::Cmp::Has | query::Cmp::Some));
         if !plain {
             return Err(Error::Adapt("scope pred is cells only".into()));
         }

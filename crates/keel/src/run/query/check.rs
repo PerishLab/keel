@@ -40,9 +40,9 @@ impl Scope {
     }
 
     fn pred(&self, pred: &Pred) -> Result<(), Error> {
-        match pred.op() {
-            Op::Has => edge(&self.unit, pred.field()).map(|_| ()),
-            Op::Some => {
+        match pred.cmp() {
+            Cmp::Has => edge(&self.unit, pred.field()).map(|_| ()),
+            Cmp::Some => {
                 let bond = edge(&self.unit, pred.field())?;
                 self.nest(bond, inner(pred)?)
             }
@@ -52,14 +52,14 @@ impl Scope {
 
     fn cell(&self, pred: &Pred) -> Result<(), Error> {
         let kind = self.unit.kind(pred.field())?;
-        if pred.op() == Op::Like && !matches!(kind, atom::Kind::Text | atom::Kind::Link) {
+        if pred.cmp() == Cmp::Like && !matches!(kind, atom::Kind::Text | atom::Kind::Link) {
             return Err(Error::Adapt("like wants a text field".into()));
         }
         Ok(())
     }
 
     fn nest(&self, bond: &crate::plan::Edge, nest: &Pred) -> Result<(), Error> {
-        if matches!(nest.op(), Op::Has | Op::Some) {
+        if matches!(nest.cmp(), Cmp::Has | Cmp::Some) {
             return Err(Error::Adapt("nested bond pred denied".into()));
         }
         self.kind(bond, nest.field()).map(|_| ())
@@ -83,14 +83,14 @@ impl Scope {
     }
 
     fn weigh(&self, pred: &Pred) -> Result<(), Error> {
-        match pred.op() {
-            Op::Has => key(pred.value()).map(|_| ()),
-            Op::Some => {
+        match pred.cmp() {
+            Cmp::Has => key(pred.value()).map(|_| ()),
+            Cmp::Some => {
                 let bond = edge(&self.unit, pred.field())?;
                 let nest = inner(pred)?;
                 fits(self.kind(bond, nest.field())?, nest.values())
             }
-            Op::Null => Ok(()),
+            Cmp::Null => Ok(()),
             _ => fits(self.unit.kind(pred.field())?, pred.values()),
         }
     }
@@ -137,7 +137,7 @@ pub(crate) fn range(
 pub(crate) fn reached<'a>(unit: &'a Unit, tree: &Tree) -> Vec<&'a crate::plan::Edge> {
     let mut out = Vec::new();
     for pred in tree.preds() {
-        if matches!(pred.op(), Op::Has | Op::Some)
+        if matches!(pred.cmp(), Cmp::Has | Cmp::Some)
             && let Ok(bond) = edge(unit, pred.field())
         {
             out.push(bond);

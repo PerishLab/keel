@@ -1,7 +1,7 @@
 use keel::adapt::Error;
 use keel::bind;
 use keel::estate::Fault;
-use keel::wire::Val;
+use keel::wire::Scalar;
 
 #[path = "../support/mod.rs"]
 mod support;
@@ -70,7 +70,7 @@ async fn evolved() {
         Err(err) => panic!("unexpected {err}"),
         Ok(_) => panic!("expected the old Keel to stop after evolution"),
     }
-    assert_eq!(spot.held().await[0][0], Val::Int(2));
+    assert_eq!(spot.held().await[0][0], Scalar::Int(2));
     assert!(spot.names().await.is_empty());
 
     drop(bind(grown(), spot.wire().await).await.expect("gain"));

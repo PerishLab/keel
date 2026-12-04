@@ -4,7 +4,7 @@ use axum::http::{Request, StatusCode};
 use keel::adapt::db::Sqlite;
 use keel::adapt::{Error, Store};
 use keel::atom::string;
-use keel::wire::Val;
+use keel::wire::Scalar;
 use keel::{Graph, resource};
 use serde_json::json;
 use std::sync::Arc;
@@ -48,7 +48,7 @@ impl keel::Wire for Shaky {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         self.gone()?;
         let named = self.knobs.named.load(Ordering::Relaxed);
         self.wire.run(sql, args).await.map_err(|err| match err {
@@ -59,12 +59,12 @@ impl keel::Wire for Shaky {
         })
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.gone()?;
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         self.gone()?;
         let check = sql.starts_with("SELECT 1 FROM") && sql.contains(" != ?2 AND ");
         if check && self.knobs.blind.load(Ordering::Relaxed) {

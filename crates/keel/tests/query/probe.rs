@@ -3,7 +3,7 @@ use keel::adapt::db::Sqlite;
 use keel::atom::string;
 use keel::ddl::Grain;
 use keel::resource;
-use keel::wire::{Val, Wire};
+use keel::wire::{Scalar, Wire};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -37,13 +37,17 @@ impl<I: Wire> Wire for Count<I> {
     fn grain(&self) -> Grain {
         self.inner.grain()
     }
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, keel::adapt::Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, keel::adapt::Error> {
         self.inner.run(sql, args).await
     }
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, keel::adapt::Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, keel::adapt::Error> {
         self.inner.plant(sql, args).await
     }
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, keel::adapt::Error> {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        args: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, keel::adapt::Error> {
         self.tally.reads.fetch_add(1, Ordering::Relaxed);
         if sql.contains("grant") {
             self.tally.grants.fetch_add(1, Ordering::Relaxed);

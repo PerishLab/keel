@@ -18,13 +18,13 @@ pub fn table() -> Table {
         .expect("table")
 }
 
-pub fn temp(label: &str) -> PathBuf {
+pub fn scratch(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "keel-column-{label}-{}-{}",
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::SeqCst)
     ));
-    std::fs::create_dir_all(&path).expect("temp");
+    std::fs::create_dir_all(&path).expect("scratch");
     path
 }
 

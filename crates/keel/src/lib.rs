@@ -18,8 +18,8 @@ pub use model::spec::Resource;
 pub use run::cap::Grant;
 pub use run::face::{Core, Face, Tx, Who};
 pub use run::life::{Cell, Ends, Row, Tie};
-pub use run::query::{Ask, Bag, Op, Pack, Pred, Rank, Slice, Sort, Tree, form};
-pub use wire::{Val, Wire};
+pub use run::query::{Ask, Bag, Cmp, Pack, Pred, Rank, Slice, Sort, Tree, form};
+pub use wire::{Scalar, Wire};
 
 #[cfg(feature = "http")]
 pub use serve::{Operator, app};

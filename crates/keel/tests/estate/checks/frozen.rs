@@ -6,10 +6,10 @@ use keel::bind;
 use keel::estate::Fault;
 use keel::spec::{Resource, Spec};
 
-struct Mutable;
+struct Plain;
 struct Frozen;
 
-impl Resource for Mutable {
+impl Resource for Plain {
     fn name() -> &'static str {
         "Fact"
     }
@@ -35,12 +35,9 @@ impl Resource for Frozen {
 #[tokio::test]
 async fn mode() {
     let path = spot("frozen_mode");
-    let core = crate::support::boot(
-        graph::<Mutable>(),
-        Sqlite::file(&path).await.expect("first"),
-    )
-    .await
-    .expect("bind");
+    let core = crate::support::boot(graph::<Plain>(), Sqlite::file(&path).await.expect("first"))
+        .await
+        .expect("bind");
     drop(core);
     match bind(
         graph::<Frozen>(),

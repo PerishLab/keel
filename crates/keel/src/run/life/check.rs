@@ -5,7 +5,7 @@ use crate::ddl::Grain;
 use crate::model::manifest::Manifest;
 use crate::plan::Plan;
 use crate::spec::Spec;
-use crate::wire::{Val, Wire};
+use crate::wire::{Scalar, Wire};
 use crate::{Core, Graph};
 use std::cell::Cell;
 
@@ -19,7 +19,7 @@ impl Wire for Step {
         self.wire.grain()
     }
 
-    async fn run(&mut self, sql: &str, args: &[Val]) -> Result<u64, Error> {
+    async fn run(&mut self, sql: &str, args: &[Scalar]) -> Result<u64, Error> {
         let done = self.wire.run(sql, args).await?;
         if sql.contains(self.needle) {
             advance();
@@ -27,11 +27,11 @@ impl Wire for Step {
         Ok(done)
     }
 
-    async fn plant(&mut self, sql: &str, args: &[Val]) -> Result<i64, Error> {
+    async fn plant(&mut self, sql: &str, args: &[Scalar]) -> Result<i64, Error> {
         self.wire.plant(sql, args).await
     }
 
-    async fn rows(&mut self, sql: &str, args: &[Val]) -> Result<Vec<Vec<Val>>, Error> {
+    async fn rows(&mut self, sql: &str, args: &[Scalar]) -> Result<Vec<Vec<Scalar>>, Error> {
         let rows = self.wire.rows(sql, args).await?;
         if sql.contains(self.needle) {
             advance();
