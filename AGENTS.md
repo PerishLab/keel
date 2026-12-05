@@ -1,439 +1,111 @@
-# Agents
+# Keel
 
-Read the canonical [PerishLab delivery governance](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md)
-at work start and again before delivery or Issue closure. That document owns
-organization-wide Issue, pull-request and acceptance policy; this file keeps
-repository-specific constraints without copying that policy.
+开工前及交付、关闭 Issue 前须先阅读权威的 [PerishLab delivery governance](https://github.com/PerishLab/.github/blob/main/GOVERNANCE.md)。该文档管辖组织级的 Issue、PR、验收与交付策略；本宪章仅保留 Keel 仓库特有的架构边界、技术不变量与验证要求，不重复抄录组织政策。
 
-Keel is a data-model description engine. Business callers declare resources,
-fields, relations, and runtime values; the engine owns control fields,
-lifecycle, authority, transactions, storage projection, events, cache, estate
-evolution, and genesis. HTTP and stores are projections of that closure, not
-business authoring surfaces.
+## Question
 
-## Product boundary
+Keel 是声明式数据模型描述引擎：业务调用方只声明资源、字段、关系与运行时值，引擎统一拥有控制字段、生命周期、权限、事务、存储投影、事件、缓存、estate 演进与创世（genesis）。HTTP 与底层存储皆为该闭包的投影，而非业务编写面。
 
-- Authentication stops before Keel. A caller proves credentials and injects
-  one live identity row id as `Operator`; Keel never learns login, password,
-  session, recovery, OIDC, or product identity policy.
-- `Core` is the possession face. `Face` is the operator-scoped face. Resource
-  effects must return through one of them; caller packages carry no hidden
-  engine privilege.
-- The `keel` library reads no configuration file, discovers no path, and
-  knows no environment variable. Callers construct `Estate`, open a `Wire`,
-  choose listen values, and hand them over. Only the executables read their
-  flags and environment.
-- Keel ships two executables so it can be operated and tested from outside
-  (PerishLab/.github#127). `keel-api` serves one sealed estate: it reads the
-  model from the estate, never compiles business types, and takes `--store`
-  (`sqlite:PATH`, a `postgres://` URL or keyword conninfo), `--listen`
-  (default `0.0.0.0:8080`) and `--prefix`, or `KEEL_STORE`, `KEEL_LISTEN` and
-  `KEEL_PREFIX`. On SIGTERM or SIGINT it stops accepting connections, drains
-  in-flight requests and exits 0. `keel bootstrap` seals a vacant estate from
-  a manifest file and writes the sudo token only to a new custody file, mode
-  0600. A retry with the same model reports an already-sealed estate without
-  writing custody. The CLI removes a new file on definite failure and keeps it
-  if the store becomes unavailable during commit. `keel status` reports vacant,
-  sealed or unknown. `keel model` prints the canonical manifest of a file or of
-  a sealed estate.
-- Ordinary `bind` never initializes an empty namespace. `bootstrap` exposes
-  status, possession mint, and transactional seal while the caller owns custody.
-  `Bootstrap::custody` serializes bootstrap attempts and calls the caller's
-  sink once, after staging genesis and before committing. It returns the new
-  Core on first seal. An exact, already-sealed model returns `None` without
-  minting or calling the sink. A partial estate or different model refuses.
-  A sink error rolls genesis back. The sink owns its external side effects,
-  which can survive interruption or a commit failure. `adopt` is the explicit
-  exact-projection exception for an unsealed namespace.
-- `bind.rename(from, to)` explicitly migrates one pure leaf resource rename
-  between exact qualified keys. Fields, mode, outgoing point relations, root,
-  and all other resources must remain equal. Serial fields, many-to-many and
-  incoming relations (including self references), occupied destinations,
-  multiple declarations and historical destination identity clocks refuse.
-  The native generation transaction preserves stored rows, control fields,
-  outgoing references and the identity high-water mark; grant validation may
-  refuse and never rewrites authority. Failure rolls back the generation and
-  clock together. Default bind evolution remains unchanged. An already exact
-  target model accepts the declaration as a no-op, including a new estate
-  bootstrapped with that target; the source is no active resource or route alias.
-- Source code admits no comments. Refactor unclear behavior into names, types,
-  modules, and tests. Repository prose belongs only to the admitted root
-  documents; release notes live on Depot.
+## Responsibility
 
-## Repository map
+- **引擎核心与宏（`crates/keel`、`crates/macro`）**：负责模型编译、运行时引擎、`Wire` 存储适配器、HTTP 投影与资源声明宏。`Core` 为持有面（possession face），`Face` 为操作者作用域面（operator-scoped face）；所有资源副作用须经二者之一返回，调用方包不得持有隐藏引擎特权。
+- **两个独立可执行程序（`crates/api`、`crates/cli`，对应 `PerishLab/.github#127`）**：
+  - `keel-api`：服务单个已封存（sealed）estate，仅从 estate 读取模型、永不编译业务类型。接受 `--store`（`sqlite:PATH`、`postgres://` URL 或 keyword conninfo）、`--listen`（默认 `0.0.0.0:8080`）、`--prefix`（或 `KEEL_STORE`、`KEEL_LISTEN`、`KEEL_PREFIX`），以及 `--collection-retain`、`--collection-batch`、`--collection-period`（或 `KEEL_COLLECTION_RETAIN`、`KEEL_COLLECTION_BATCH`、`KEEL_COLLECTION_PERIOD`）。收到 SIGTERM 或 SIGINT 时停止接收新连接、排空在途请求并以退出码 0 退出。
+  - `keel` CLI：`keel bootstrap` 依据 manifest 文件封存空置（vacant）estate，并仅将 sudo 令牌写入新建的 0600 权限 custody 文件（同模型重试报告已封存且不写 custody；明确失败时删除新建文件，提交期间存储不可用则保留）；`keel status` 报告 `vacant`、`sealed` 或 `unknown`；`keel model` 打印文件或已封存 estate 的规范 manifest。
+- **调用方空间配套包**：仅组合 `keel` 公开面，无特权后门——`crates/gate`（默认凭据包）、`crates/relay`（默认 webhook 消费者）、`crates/blob`（能力门控对象元数据与预签名字节包，字节不进入 Keel）、`crates/column`（追加式不可变 Parquet 记录包，记录不进入 Keel）、`crates/document`（结构化文档模型、条件执行与原生 redb 载荷，Keel 仅持资源控制元数据）。
 
-- `crates/keel` — model compiler, runtime engine, adapters, HTTP projection.
-- `crates/api` — `keel-api`, and the store opening and ceremonies the CLI
-  shares.
-- `crates/cli` — the `keel` operator CLI.
-- `crates/macro` — resource declaration macros.
-- `crates/gate` — default credential package in caller space.
-- `crates/relay` — default webhook consumer in caller space.
-- `crates/blob` — capability-gated object metadata and presigned-byte package;
-  bytes never enter Keel.
-- `crates/column` — append-only record package keeping records verbatim in
-  immutable Parquet parts; records never enter Keel.
-- `crates/document` — structural document models, conditional execution and
-  native redb payloads; Keel holds resource control metadata only.
-- `Containerfile` — the `keel-api` image. Its build context is only this file
-  and a `keel-api` binary beside it; it bakes in no configuration.
-- `.cargo` — the `perish` registry configuration.
-- `.runseal` — committed inert Runseal resources.
+## Invariants
 
-## Maintenance laws
+### 引擎核心、创世与演进
 
-- Keep the dependency direction centered on `keel`; packages compose its
-  public faces and never receive a privileged backchannel.
-- Keep stores behind `Wire`. Driver row types, SQL dialects, and backend
-  identity must not leak into model or lifecycle semantics.
-- `Postgres` exposes no schema reset operation. Tests that need a vacant
-  Postgres store provision a fresh scratch database outside Keel.
-- A package that declares a query surface owes a canonical description of it:
-  bounded text, round-trip `describe` and `parse`, and explicit refusal of
-  unknown versions, fields and constructs. Every such query keeps the engine's
-  envelope: candidates authorized through the caller's Face before payload is
-  read, bounded costs refused rather than truncated, stable error kinds, and a
-  stated ordering and snapshot scope. A description is data, never a grammar:
-  no package adds a text query language, and the engine parses no query text.
-- Preserve the six engine verbs. New ceremonies compose verbs; they do not
-  create private write paths. Rust callers create grants with
-  `grant(Grant::new(who, verb, unit, scope))` and revoke them with
-  `revoke(id)` on `Core`, `Face` or `Tx`. Name-dispatched Rust row
-  writes to `@grant` return `Error::Grant`. Grant reads and the
-  existing HTTP resource and batch projections retain their contracts.
-- A `Core` serves a cached read only while its `Wire` epoch is unchanged since
-  the cached read: SQLite's `data_version`, Postgres's current snapshot. Commits
-  from other connections, including other processes, therefore invalidate it.
-  A `Wire` without an epoch reads uncached.
-- A unique field is a key over the rows that have no expiry, so a leased row
-  holds no key. The partial unique index, the write checks for fields and for
-  one2one refs, and the estate guard read a key with that one liveness, so one
-  process and many give the same answer. Occupancy that outlives a lease is a
-  product's own model.
-- A key has no null part: a unique scope is a required field or ref, so a
-  model check refuses an optional one before any store reads the key.
-- An adapter reports a store fault by kind: `Store::Down` for a store that
-  cannot answer, `Store::Taken` for a unique key the store refused, and
-  `Store::Fault` for the rest. HTTP answers them 503, 409 and 500, and
-  `/health` fails when one round trip to the store does. A refused key answers
-  `field <name> taken`, as Keel's own check does. No caller sees driver text
-  or a physical name; the driver's text goes only to the server log.
-- `/-/keel` is Keel's operator interface, open to sudo only: a row's
-  `created_at`, `updated_at` and `expires_at`, and the pulse after a cursor, in
-  Keel's own words. It serves operators, debugging and black-box proof.
-  Products never depend on it, and a product deadline stays a product field. A
-  model cannot name a unit `-`.
-- Resource paths answer only what a model declares: a row is its `id`, fields
-  and refs, and a tie is its `id`, `left`, `right` and fields. Expiry and
-  timestamps stay inside Keel. `@seal` and `@pulse` are refused on every
-  resource path, in `/batch` and in `/query`; `@grant` is managed there by
-  design.
-- A lifecycle check that reads another row locks it when the store can:
-  `end` takes each layer of its cascade `FOR UPDATE` before it collects the
-  next one, and `put`, `set` and `tie` read each target `FOR SHARE`. On
-  Postgres, under `READ COMMITTED`, the later of two racing writers waits and
-  re-reads the committed row, so no live row or tie refers to an ended one
-  across processes. SQLite's single writer already serializes them.
-- A query reads a tie only while its target is live. `link`, `has` and
-  `some` take ties through one reader, so a tie to an ended row is gone from
-  every path, and an error reading ties fails the query instead of matching
-  nothing.
-- A row retires from the ties it holds, and a tie holds its target only while
-  its holder is live. `end` and `lease` retire a row and its root children
-  first, then refuse while a live row or a tie with a live holder outside them
-  still refers to any of them, so references within one cascade never hold it
-  open. The cascade is collected, locked, marked and checked as sets, one
-  layer and one unit or bond at a time, so the statements an `end` runs are
-  bounded by the model, never by the rows it ends.
-- Each Core collects expired business rows, grants and ties in background batches.
-  `Estate.collection` defaults to a 30-day retention, 256 rows per transaction
-  and a 60-second sweep period; callers may configure `retain` (including
-  `forever`), `batch` (1 through 4096) and `period` (positive seconds) before
-  bind or bootstrap. A lease is eligible only after its expiry plus retention.
-  A live or retained point referrer protects its target, and a remaining tie
-  protects both endpoints; ties whose own expiry or either endpoint's expiry
-  has passed retention are collected first. Old expired referrers outside
-  retention do not preserve a target forever, including reference cycles.
-  Each batch locks its candidates, rechecks references after the lock, verifies
-  the active model and commits separately. A Core with an obsolete model
-  refuses collection; dropping the Core cancels its tasks. Generation cleanup,
-  identity clocks and pulse history keep their existing contracts.
-  `keel-api` exposes `--collection-retain`, `--collection-batch` and
-  `--collection-period`, or `KEEL_COLLECTION_RETAIN`,
-  `KEEL_COLLECTION_BATCH` and `KEEL_COLLECTION_PERIOD`, with the same defaults.
-- `Hook::collect` observes committed removal identities through a bounded,
-  best-effort channel, outside the database transaction. Hook absence, failure,
-  timeout or panic, and a full notification channel never gate or undo
-  collection or block later batches. Notifications may be dropped; there
-  is no durable delivery or retry promise. Generation `Hook::purge` keeps its
-  existing contract. Row collection frees database space for reuse; shrinking
-  database files or vacuuming is not promised.
-- Indexes are part of the storage projection: every ref column and both sides
-  of every join table carry an index on the column and its expiry. An estate
-  whose model is unchanged gains the indexes the projection adds in place,
-  before it serves, in one transaction that records the new held shape; an
-  index that fails to build leaves the estate as it was and refuses the bind.
-  A missing table or an index the projection lacks is drift. Columns follow the
-  field order of the model that built the estate, which the digest does not
-  fix, so they are held by the digest and the held shape, not compared with
-  the projection.
-- Preserve fail-closed behavior for unknown schema changes, physical drift,
-  unparsed query state, ambiguous identity, lost bootstrap custody, and stale
-  stream cursors.
-- Vocabulary deltas live with the implementation. Register only real compound
-  product atoms in `ectropy.toml`; do not maintain a parallel source glossary.
-- A public semantic change updates this document and re-affirms it with
-  `plumb affirm --write` in the same change when it moves a claim here.
+- 依赖方向以 `keel` 为中心；存储一律居于 `Wire` 之后，驱动行类型、SQL 方言与后端身份不得泄漏到模型或生命周期语义。
+- 保留六大引擎动词（six engine verbs）；新仪式组合动词而不创建私有写路径。Rust 调用方在 `Core`、`Face` 或 `Tx` 上使用 `grant(Grant::new(who, verb, unit, scope))` 授权、`revoke(id)` 撤权；按名称派发的 Rust 行写入 `@grant` 返回 `Error::Grant`，授权读取与现有 HTTP 资源/批处理投影保持契约。
+- 普通 `bind` 永不初始化空命名空间。`bootstrap` 暴露状态、持有凭证铸造与事务性封存，custody 由调用方自行持有：`Bootstrap::custody` 串行化 bootstrap 尝试，在暂存创世之后、提交之前调用一次调用方 sink；首次封存返回新 `Core`，已封存且模型完全一致返回 `None`（不铸造、不调 sink），部分 estate 或不同模型拒绝；sink 失败则回滚创世，外部副作用归 sink 自行承担（可在中断或提交失败后留存）。`adopt` 是面向未封存命名空间的显式精确投影例外。
+- `bind.rename(from, to)` 仅显式迁移单个精确限定键之间的纯叶子资源重命名：字段、模式、出向点关系、root 与其余所有资源须完全一致；含 serial 字段、多对多或入向关系（含自引用）、目标已被占用、重复声明或目标存在历史身份时钟均拒绝。原生代际事务保留已存行、控制字段、出向引用与身份高水位；权限校验可拒绝且永不重写权限，失败时代际与时钟一并回滚。默认 bind 演进不变；已与目标完全一致的模型（含以该目标新 bootstrap 的 estate）视声明为 no-op，源名不再作为活跃资源或路由别名。
+- 索引属于存储投影：每个 ref 列及每张 join 表的双侧均携带 `(column, expiry)` 索引。模型未变的 estate 在服务前于单事务内原地补建投影新增索引并记录新 held shape，建索引失败保持原状并拒绝 bind；缺表或存在投影未声明索引均视为 drift。列顺序遵循建库模型字段序（digest 不固定列序），由 digest 与 held shape 守卫而非与投影逐列比对。
+- 遇未知 schema 变更、物理 drift、未解析查询状态、歧义身份、bootstrap custody 丢失或陈旧流游标，一律 fail-closed。
 
-## keel-blob
+### 权限、接口投影与错误语义
 
-- `blob!` adds veiled catalog resources beside the existing Asset. `Vault::open`
-  is async and requires a successful signed HeadBucket. It binds one bucket
-  address to a random estate namespace stored in Keel. The bucket credentials
-  need list, get, put and delete access. Every issued upload has
-  its own random name and an immutable catalog binding. A restore keeps the
-  bindings present in its snapshot. A reset creates a fresh namespace.
-- POST `/asset` accepts a nonnegative byte size and a lowercase hexadecimal
-  SHA-256 digest. It creates the Asset through the operator Face and returns the
-  existing `id` and `put` fields plus the required `headers` for the signed
-  upload. The S3 endpoint verifies the signed content length and SHA-256
-  checksum. The client sends the returned checksum header and a body of the
-  declared length. Fetch requires Face visibility and an unchanged size and
-  digest in the catalog binding. A failed catalog write can leave an Asset
-  without an upload or download capability. Legacy Asset rows lack a binding
-  and fetch returns 404 for them.
-- The Vault periodically lists its bucket prefix in bounded pages. It deletes
-  an object only when its exact binding exists in this estate and its Asset is
-  no longer live, including after root cascade or lease expiry. The catalog
-  retains these identities so failed or late uploads and failed deletions can
-  be revisited after restart. Physical byte reclamation in versioned buckets
-  requires the bucket's noncurrent-version lifecycle. A restored snapshot
-  shares the objects it restored, so keep one authoritative estate for those
-  rows. Operators own objects and bindings outside the restored snapshot.
+- 资源路径仅输出模型声明内容：行仅含 `id`、字段与 refs，tie 仅含 `id`、`left`、`right` 与字段；expiry 与时间戳留在 Keel 内部。`@seal` 与 `@pulse` 在所有资源路径、`/batch` 与 `/query` 中均被拒绝；`@grant` 按设计在其中管理。
+- `/-/keel` 为仅向 sudo 开放的运维面，以 Keel 自身语义提供行的 `created_at`、`updated_at`、`expires_at` 及游标之后的 pulse，仅用于运维、调试与黑盒证明；模型不得将 unit 命名为 `-`。
+- 适配器按种类上报存储故障：`Store::Down`（无法响应，HTTP 503）、`Store::Taken`（存储拒绝唯一键，HTTP 409，返回与 Keel 自检一致的 `field <name> taken`）、`Store::Fault`（其余故障，HTTP 500）；`/health` 在单次存储往返失败时失败。调用方永不可见驱动原文或物理名，驱动原文仅入服务端日志。
+- 任何声明查询面的包均须提供规范描述：有界文本、`describe`/`parse` 往返一致，并显式拒绝未知版本、字段与构造；须遵循引擎信封——先经调用方 `Face` 鉴权候选再读载荷、有界成本超限拒绝而非截断、稳定错误类、明确排序与快照范围。描述是数据而非语法。
 
-## keel-column
+### 缓存、唯一键、锁、生命周期与回收
 
-- Embedders can add the frozen `keel_column::Channel` resource to their graph
-  and provision one row per source and mode (`append` or `scan`). Provisioning
-  and grant administration are trusted operations. Grant a machine or reader
-  native `see` on the appropriate Channel row. Each `Store::of(operator, source)`
-  operation resolves that live row through the store estate's Face. The scoped
-  view exposes append, raw scan, query and join; query and join intersect the
-  source axis before execution and refuse a filter or condition that names
-  another source. Access refusals can be identified by
-  `Error::refused()`. Keep the possession Store private.
-- The source is the value of the table's declared grain key. The view checks
-  the whole batch against that key before writing and intersects every scan
-  with it. An unkeyed table refuses scoped access. Authorization admits the
-  current operation; a later call, including retry, checks again. The caller
-  validates product-specific fields embedded in opaque bytes.
-- A scoped append returns after the normal durable segment commits. Retries
-  use the same operator, token, order and records. The store derives a token
-  over that input, using the existing per-partition replay window. Different
-  content under the same caller label is a different batch. After a storage
-  failure, some partitions may have committed; retry the original batch.
-  Legacy possession callers retain their existing token and storage semantics.
+- `Core` 仅在 `Wire` epoch 自缓存读以来未变时提供缓存读（SQLite 为 `data_version`，Postgres 为当前快照），跨连接与跨进程提交自动失效；无 epoch 的 `Wire` 不缓存。
+- 唯一字段仅覆盖无 expiry 的活跃行，租约行（leased row）不占键；部分唯一索引、字段与 one2one ref 写检查及 estate guard 共享同一活跃度语义，单进程与多进程一致。唯一键不得含 null 分量：unique scope 须为必填字段或 ref，模型检查在读存储前拒绝可选字段。
+- 读取他行的生命周期检查在存储支持时加锁：`end` 按层对级联目标加 `FOR UPDATE` 再收集下一层，`put`、`set`、`tie` 对目标加 `FOR SHARE`；Postgres `READ COMMITTED` 下并发写者等待并重读已提交行，杜绝跨进程活行/tie 指向已结束行（SQLite 单写者天然串行）。
+- 查询仅在目标存活时读取 tie：`link`、`has`、`some` 共用同一 tie 读取器，指向已结束行的 tie 在所有路径不可见，读 tie 出错直接使查询失败而非空匹配。
+- 行退出时释放其持有的 tie，tie 仅在持有者存活时固定目标。`end` 与 `lease` 先标记行及其 root 子树退出，再拒绝外部活行或活持有者 tie 的残余引用，确保同级联内部互引不阻塞退出；级联按层、按 unit/bond 以集合方式收集、加锁、标记与检查，语句数仅受模型规模而非行数约束。
+- 每个 `Core` 后台分批回收过期业务行、grant 与 tie：`Estate.collection` 默认保留 30 天、每事务 256 行、扫描周期 60 秒；调用方可在 bind/bootstrap 前配置 `retain`（含 `forever`）、`batch`（1..=4096）与 `period`（正整数秒）。租约仅在 `expiry + retain` 后可回收；存活或保留期内的点引用者保护目标，残留 tie 保护两端，自身或任一端超保留期的 tie 优先回收；超保留期的旧过期引用者（含引用环）不永久钉住目标。每批锁定候选、锁后复检引用、校验活跃模型并独立提交；模型过时的 `Core` 拒绝回收，丢弃 `Core` 取消任务；代际清理、身份时钟与 pulse 历史保持原契约。
+- `Hook::collect` 在事务外经有界尽力通道观察已提交移除身份；hook 缺失、失败、超时、panic 或通道满均不阻断、不回滚回收且不阻塞后续批次，通知可丢弃且无持久投递或重试承诺；代际 `Hook::purge` 保持原契约。行回收仅释放可复用空间，不承诺缩容或 vacuum。
 
-- It is a package beside the engine, like `keel-blob`: it composes only
-  Keel's public faces, changes no `Wire`, `Grain`, verb or estate evolution,
-  and knows no caller's record semantics.
-- A table declares a time column, key columns, a sort order over keys and a
-  partition grain (an optional key and a time width). Every record keeps its
-  raw bytes verbatim in the `raw` column beside the time and key values its
-  caller extracted; returning a record returns those bytes exactly.
-- `Table::schema` exposes non-null UInt64 time, ordered Utf8 keys and Binary
-  raw, followed by declared nullable fields. `Table::field` adds Bool, Int,
-  Uint, Text or Bytes, mapped to Boolean, Int64, UInt64, Utf8 or Binary. Names
-  are distinct across all columns; additional fields cannot become sort or
-  partition keys. `fields` exposes their identity, order, type and nullability.
-- `describe` and `parse` round-trip a canonical description at most 1 MiB:
-  format 1 for field-free tables, format 2 for nullable fields. Unknown
-  versions, types, fields and invalid declarations refuse. Existing format-1
-  descriptions remain unchanged. Every additional field is nullable; omitted
-  suffix values mean null, with no inferred value or backfill.
-- A column root binds its physical declaration in `model.json`, under its
-  writer lock, by synced atomic publication before record recovery or writes.
-  Ordinary `Store::open` requires the exact model, including ordered keys,
-  fields, sort and grain; it never upgrades. Invalid or changed bindings
-  refuse before recovery can truncate segments or remove orphan parts.
-- `Store::evolve` opens an existing bound root explicitly with an appended
-  nullable field suffix. Existing field names, types, order, nullability and
-  the base layout must match. While holding the exclusive writer lock it
-  validates history against the saved model, then atomically replaces and
-  syncs the binding before recovery; it rewrites no part or segment. An equal
-  model is an idempotent reopen. The old writer must close first; this is not
-  live evolution. A publication failure may leave the old or new complete
-  binding; reread it rather than assuming a rollback. Torn historical tails
-  must first recover under the saved model. Missing bindings, incompatible
-  changes and contradictory history refuse before publication.
-- `Record` and legacy append/write keep their shape and supply null for all
-  additional fields. `Record::values` constructs a `Row` with a positional
-  nullable-value prefix; `Store::write` and `Table::rows` accept typed rows.
-  Type or width mismatches refuse before writes. Raw remains byte-for-byte
-  caller data, independent of extracted values. Typed WAL entries are
-  CRC-framed beside unchanged legacy entries and share token/fsync recovery.
-- A historical nonempty root without a binding requires explicit
-  `Store::adopt` with its original table declaration. Adoption first reads
-  referenced part schemas, key/time ordering and partition membership, and
-  verifies complete acknowledged open segments, record widths and partitions,
-  refusing unknown segment names or multiple unpublished nonempty segments;
-  it then publishes the binding and runs ordinary recovery. Its validation
-  refusals leave record files unchanged. Torn legacy segments must first be
-  recovered by their original writer; adoption never guesses their model.
-- Adoption attests the caller's original declaration: observations cannot
-  recover column labels from positional open values or prove a unique grain
-  from finite records. The binding describes physical storage, not estate
-  identity or business schema; Keel remains the authority for live Part rows.
-  Model-aware writers enforce it; older writers cannot, so writer rollback
-  across this boundary requires an explicit operator compatibility review.
-- A part is one immutable Parquet file written from a batch of one partition,
-  sorted by the sort keys then time: zstd, the time column delta-encoded, key
-  columns dictionary-encoded with bloom filters, page statistics. A part is
-  published without overwriting; an existing path refuses. Scans select by a
-  `[from, to)` window and exact key values, prune by row-group statistics and
-  bloom filters, and return raw bytes in sort order within a part.
-- `Query::describe` and `Query::parse` round-trip one canonical description of a
-  scan, and `join::Query` does the same for a join: format 1, at most 1 MiB;
-  unknown versions, kinds, fields, condition kinds, value tags, duplicate keys,
-  duplicate columns and duplicate conditions refuse. A description is data,
-  never a grammar.
-- `Table::query` and `Store::query` validate a `Query` before storage reads,
-  including an empty store: a nonempty half-open time window when both bounds
-  are given, declared exact key predicates, distinct declared projection
-  columns, and batches of 1 through 65536 rows. `Query::select` returns Arrow
-  batches in requested column order; `Query::count` returns the exact matched
-  count in `Stats` without emitting batches. Both reuse the existing physical
-  columns and pruning; count and projections without `raw` never decode it.
-  A historical part may have an exact physical prefix of the current schema;
-  missing nullable suffix columns return typed null arrays. Wrong column
-  names, types, nullability or order refuse. New scalar fields are selectable;
-  predicates remain time and declared exact key predicates only.
-- `Store::join` accepts `join::Query`: two projected logical inputs of the
-  same store, existing time/key filters, typed Equal or explicit Missing
-  conditions, and one scalar key on each side. Both inputs compile and validate
-  before storage reads, even on an empty root. Key types must match exactly;
-  equality with null refuses in favor of Missing. Null keys never match;
-  false, zero and empty text/bytes remain ordinary keys.
-- Joins default to Left mode; Inner is explicit. Every duplicate combination
-  is returned, with no deduplication or guessed single counterpart. A
-  `join::Batch` contains aligned left/right Arrow batches and a non-null
-  `present` bitmap; it distinguishes an unmatched right row from a matched
-  all-null projection. Left mode makes all right output fields nullable.
-  Output follows input scan and bucket insertion order, with no global order.
-- Both join inputs capture selected open records and part membership under
-  one state lock, then read immutable files outside it with one shared scan
-  budget. Right builds the index, then left probes it. Only projection, key
-  and condition columns are read; raw is avoided unless one needs it. This
-  view has the existing file-retention grace, no persistent pin, cross-store
-  snapshot or RDS transaction. Missing files or read faults fail the join.
-- Join defaults allow 100000 indexed right rows, 64 MiB of charged index
-  storage, ten million work steps, one million result rows, 64 MiB of charged
-  results, and 8 MiB per output batch. Batch row count is 1 through 65536;
-  batch charge cannot exceed 64 MiB. Zero budgets are valid; positive charges
-  against them refuse. Scan limits apply jointly to both inputs;
-  all limits refuse explicitly, never truncate a successful result.
-- Join index charge includes fixed Value/vector cells, visible payload and
-  key payload per indexed row, including duplicates. Result charge includes
-  fixed cells/vectors, payload and presence per pair. A pair must fit one
-  batch. These charges exclude hash bucket/capacity, allocator and Arrow
-  buffer overhead, and are no RSS guarantee. Borrowed key lookup avoids
-  copying probe keys. Work counts input visits, condition checks and bucket
-  comparisons; it is no CPU-time measurement.
-- `join::Stats` separates combined scan counters from eligible left/right
-  rows and their null keys, indexed rows, matched pairs, missing left rows,
-  returned rows/batches, charged index/result bytes and work. Scan rows and
-  batches describe input delivery to the operator, not joined output, and
-  repeated input visits are counted separately. Missing left rows are counted
-  in both modes, including null keys; right null keys are counted but never
-  indexed. Callback, storage and budget errors leave output partial until
-  final success. The operator gives no business identity or lifecycle meaning
-  to a match and defines no cross-store join or optimizer.
-- Query defaults bound candidate rows to ten million, matched rows to one
-  million, file reads and open snapshot payload each to 256 MiB, and batches
-  to 1024 rows. Callers may set `Limit` and batch size. A refusal or callback
-  error fails the query; previously emitted batches are partial until the
-  final success. A limit never silently truncates a successful count.
-- Query `Stats` distinguish opened files, admitted row groups, candidate rows
-  (all rows in admitted groups plus visited open records), matched rows,
-  successfully returned rows and batches, file bytes read through the reader,
-  and copied open snapshot payload bytes (time, all keys, selected raw and
-  selected scalar payload).
-  Read bytes include metadata and bloom reads, even repeated ranges; they
-  describe neither physical disk I/O nor CPU. Snapshot payload excludes
-  allocation overhead and Arrow buffers; these limits are no RSS guarantee.
-- A store query selects live part paths and copies matching open records
-  under one lock, then reads parts and returns batches outside it. Count
-  copies no open payload; other projections copy raw and scalar payload only
-  when selected.
-  Ordering remains per part and sorted open records, with no global ordering,
-  pagination, persistent snapshot or pin beyond the retention grace.
-- An append carries a caller batch token and is acknowledged only after its
-  partition's open segment is fsynced: CRC-framed records closed by the token
-  frame, so a torn or unclosed tail is truncated on recovery and an
-  unacknowledged batch never becomes visible. A token already applied to a
-  partition, in its open segment or its recent parts, is acknowledged without
-  writing; per-record deduplication belongs to later merging.
-- A segment seals at 16 MiB of raw plus encoded scalar values or 5 minutes
-  of age into a part
-  whose `Part` row is published in Keel; a part is visible only through a live
-  row. Callers plug `stock` into their Graph and so host a Keel estate.
-- Retention ends a partition's rows in one transaction and drops its open
-  segment; part files are deleted only after a grace, so scans in flight keep
-  their files. Recovery deletes every file no live row references and every
-  segment already published.
-- One process holds a root's lock; scans take a snapshot of live parts and
-  open segments and read files outside the lock.
-- Column execution uses arrow and parquet, never DataFusion; their roughly
-  monthly major releases are a carried upgrade.
+### keel-blob
 
-## keel-document
+- `blob!` 在既有 `Asset` 旁添加遮蔽目录资源；`Vault::open` 为 async 且须通过签名 `HeadBucket`，将桶地址绑定到存于 Keel 的随机 estate 命名空间；桶凭据须具备 list/get/put/delete 权限。每次下发上传拥有独立随机名与不可变目录绑定；恢复保留快照内绑定，重置创建新命名空间。
+- `POST /asset` 接受非负字节大小与小写十六进制 SHA-256，经操作者 `Face` 创建 `Asset` 并返回 `id`、`put` 及签名上传所需 `headers`；S3 端点校验签名 `Content-Length` 与 SHA-256，客户端须按声明长度和校验头上传。读取需 `Face` 可见且目录绑定中的大小与摘要未变；目录写失败可能留下无上传/下载能力的 `Asset`，无绑定的旧 `Asset` 读取返回 404。
+- `Vault` 按有界分页周期列举桶前缀，仅当本 estate 存在精确绑定且对应 `Asset` 已失活（含 root 级联或租约过期）时才删除对象；目录保留身份以便重启后重访失败/滞后上传与删除。开启版本控制的桶需配置非当前版本生命周期策略以回收物理字节；恢复快照共享所恢复对象，须保持单一权威 estate，快照外对象与绑定归运维方管理。
 
-- Callers plug `stock` into their Graph and declare ordered collections with
-  structural shapes. Radicula owns JSON values, exact paths, presence and atomic
-  set/remove batches. Required fields and nullable values are independent;
-  objects reject unknown fields, while maps admit arbitrary keys of one shape.
-- `Store::create` binds a vacant payload directory to one live native root id,
-  random nonce and model. `open` requires that exact binding; `evolve` explicitly
-  permits compatible collection suffixes and optional object field suffixes,
-  recursively, preserving existing names, order, types and required flags.
-- The store owns one exclusive root lock. Its sudo, operator and anonymous views
-  compose only the same Core's public Face/Tx; native grants, root inheritance
-  and lifecycle remain authoritative. Embedders retain possession authority and
-  expose these views through their own authenticated business API.
-- Each document publishes one head. A conditional edit or end checks the exact
-  token inside its native transaction. A frozen unique predecessor fence prevents
-  a second publication from the same head. Resource checks and tentative metadata
-  precede an immutable redb payload commit; the native commit publishes visibility.
-  These are two storage commits, not a distributed transaction. A native failure
-  may leave an unreferenced payload and preserves its typed store error; it does
-  not imply a domain conflict or authorize automatic replay.
-- Reads resolve a current head and immutable payload per document. Query snapshots
-  payload candidate identities, filters through the caller's Face, then evaluates
-  typed Equal/Missing conditions and exact path projections. Projection aliases
-  omit missing values and retain explicit null; traversal kind errors refuse.
-  There is no cross-document snapshot, no historical body read API, and no
-  textual query grammar. The query description is canonical: format 1, at most
-  1 MiB, 256 conditions and 256 projections; `describe` and `parse` round-trip;
-  unknown versions, fields, condition kinds, invalid paths, invalid values,
-  duplicate projection names, duplicate conditions and excess declarations
-  refuse. Execution bounds candidates, matched rows and copied payload bytes,
-  refuses explicitly instead of truncating, and reports them in `Stats`.
-- Running stores retain old payloads for in-flight readers. Reopening verifies
-  the native root and complete current documents under both declarations before
-  publishing evolution or removing unreferenced payloads. Unknown bindings,
-  missing current payloads and native enumeration failures stop cleanup. Native
-  query capacity remains a refusal boundary for recovery; no truncated list is
-  treated as complete. Revision fences remain after old bodies are reclaimed.
-- Public error positions named `parts` are decoded path segments, not pointer
-  strings. Domain patch faults retain their operation index and Radicula code.
-  The first carrier qualifies one root writer on local redb plus native SQLite
-  control metadata; it promises no multiwriter root or other backend equivalence.
+### keel-column
 
-## Operating
+- 仅组合 Keel 公开面，不改 `Wire`、`Grain`、动词或 estate 演进，不解释调用方记录语义。执行层仅用 `arrow` 与 `parquet`（承担其约每月一次的主版本升级）。
+- 嵌入方可接入冻结的 `keel_column::Channel` 资源，按 source 与模式（`append`/`scan`）预置行并授予原生 `see`（预置与授权为受信任操作，私有持有 `Store` 保持封装）。`Store::of(operator, source)` 每次操作均经 `Face` 解析活跃 `Channel` 行（重试亦重新鉴权）；`source` 为表声明的 grain key，无键表拒绝作用域访问。作用域视图暴露 append、raw scan、query 与 join，写前校验整批记录、扫描与 join 执行前与 source 轴求交并拒绝指名他源的过滤/条件，拒权由 `Error::refused()` 识别。作用域 append 按操作者、token、顺序与记录派生批 token 复用分片重放窗（同标签不同内容视为不同批次；存储失败后可能部分分片已提交，须以原批重试），旧持有方调用保持原 token 与存储语义。
+- 表声明时间列（非空 `UInt64`）、有序键列（`Utf8`）、`raw`（`Binary` 原样字节）、键排序与分片粒度（可选 key + 时间宽度），并可通过 `Table::field` 追加可空字段（`Bool`/`Int`/`Uint`/`Text`/`Bytes` 对应 `Boolean`/`Int64`/`UInt64`/`Utf8`/`Binary`）；全表列名唯一，附加字段不可作排序键或分片键，`Table::schema` 与 `fields` 暴露其元信息。表 `describe`/`parse` 往返规范描述（≤1 MiB，格式 1 为无附加字段，格式 2 为可空字段，省略后缀即 null 无回填，拒绝未知版本/类型/字段）。
+- 列根在排他写锁下以落盘原子发布将物理声明绑定于 `model.json`（早于恢复或写入）：`Store::open` 要求精确匹配（含键序、字段、排序与粒度），不自动升级，违规在截断段或删孤儿 part 前拒绝。`Store::evolve` 显式允许追加可空字段后缀（既有布局与字段须完全一致，同模型为幂等重开，旧写者须先关闭，非热演进）：持写锁校验历史后原子替换并 sync 绑定，不重写 part/段；发布失败可能留旧或新完整绑定须重读，撕裂历史尾须先由原模型恢复。历史非空无绑定根须用 `Store::adopt` 显式声明原表：先校验引用 part schema/序/分片及完整已确认打开段（拒绝未知段名或多未发布非空段，不猜撕裂旧段，拒绝不改记录文件）再发布绑定并恢复；绑定仅描述物理存储，活 `Part` 权威仍在 Keel，跨此边界回滚旧写者须经运维兼容性评审。
+- `Record` 与旧写路径保持原状并对附加字段填 null；`Record::values` 构造带位置可空前缀的 `Row` 供 `Store::write` / `Table::rows` 使用，类型或宽度不匹配在写前拒绝，类型化 WAL 项与旧项并存且共享 CRC 帧与 token/fsync 恢复。
+- 追加携带批 token，仅在分片打开段 fsync 后确认（CRC 帧以 token 帧封尾，恢复时截断撕裂/未封尾段）；已在打开段或近期 part 应用的 token 直接幂等确认。段在 16 MiB（raw + 编码标量）或 5 分钟时封存为不可变 Parquet part（按排序键再按时间排序，zstd、时间 delta 编码、键字典编码与 bloom filter、页统计，禁止覆盖已有路径），并经 Keel 活跃 `Part` 行发布可见（调用方将 `stock` 接入 Graph）。保留期在单事务结束分片行并丢弃打开段，part 文件经宽限期后删除以保护在途扫描；恢复删除无活行引用的文件与已发布段。单进程持根锁，扫描持锁快照活 part 与打开段后在锁外读文件。
+- 扫描 `Query` 与 `join::Query` 的 `describe`/`parse` 均遵循格式 1、≤1 MiB，拒绝未知版本/种类/字段/条件/值标签及重复声明。`Table::query`/`Store::query` 在读存储前校验（含空库）：非空半开 `[from, to)` 窗口、声明精确键谓词、去重投影列、批大小 1..=65536；`select` 按请求列序返回 Arrow batch，`count` 仅在 `Stats` 返回精确计数，不选 `raw` 不解码，历史前缀 part 缺失可空后缀返回类型化 null 数组，错误列定义拒绝。默认限额：候选 1000 万行、匹配 100 万行、文件读与打开段快照载荷各 256 MiB、批 1024 行；超限或回调错误使查询失败（无静默截断，已发批仅部分结果），`Stats` 区分打开文件、准入行组、候选/匹配/返回行与批、读者字节（含元数据与 bloom 重复读，非物理 I/O）及拷贝载荷字节（非 RSS 保证）。排序仅限单 part 与已排打开记录，无全局序、分页或持久 pin。
+- `Store::join` 接受同库两逻辑输入、现有时间/键过滤、类型化 `Equal`/`Missing` 条件及单标量连接键（键类型须精确一致，等值判 null 拒绝而须用 `Missing`，null 键永不匹配，false/0/空串/空字节为普通键），执行前完整校验。默认 Left 模式（右输出列全可空），Inner 显式指定；保留全部重复组合，`join::Batch` 以非空 `present` 位图区分未匹配与全 null 匹配，输出遵循扫描与桶插入序（无全局序）。两输入在单状态锁下快照后于锁外共享扫描预算执行（右建索引左探测，仅读所需列，无持久 pin/跨库快照/RDS 事务，缺文件或读故障失败）。默认限额：右索引 10 万行 / 64 MiB、1000 万 work 步、结果 100 万行 / 64 MiB、单批 8 MiB（批行数 1..=65536，批计费 ≤64 MiB，零预算合法且正消耗即拒，全量显式拒绝不截断；单对须装入单批；计费含单元格与可见/键载荷，不含哈希表/分配器/Arrow 缓冲，非 RSS 保证，借用键探测免拷贝，work 非 CPU 时间）。`join::Stats` 分离扫描与连接计数（未匹配左行含 null 键在两模式均计数，右 null 键计数不入索引），不赋予匹配业务身份或生命周期语义。
 
-- Never commit on `main`; work on a topic branch or Concord Member.
-- Guard proves every commit through the hooks `plumb configuration install`
-  projects. Before landing, run:
+### keel-document
+
+- 调用方将 `stock` 接入 Graph 并声明有序集合与结构形状；Radicula 拥有 JSON 值、精确路径、存在性与原子 set/remove 批；必填字段与可空值相互独立，对象拒绝未知字段，map 接受单一形状的任意键。
+- `Store::create` 将空置载荷目录绑定至单一活跃原生 root id、随机 nonce 与模型；`open` 要求精确绑定，`evolve` 递归允许兼容集合后缀与可选对象字段后缀（保留既有名称、顺序、类型与必填标志）。单排他根锁，sudo/operator/anonymous 视图仅组合同一 `Core` 的公开 `Face`/`Tx`，原生授权、root 继承与生命周期保持权威。
+- 每文档发布单一 head；条件编辑或结束在原生事务内校验精确 token，冻结唯一前驱栅栏（predecessor fence）阻止同 head 二次发布。资源检查与试探元数据先于不可变 redb 载荷提交，原生提交发布可见性；二者为两阶段独立存储提交而非分布式事务，原生失败可能留下未引用载荷并保留类型化存储错误（不隐含领域冲突亦不授权自动重放）。
+- 读取按文档解析当前 head 与不可变载荷。查询快照候选身份、经调用方 `Face` 过滤后评估类型化 `Equal`/`Missing` 条件与精确路径投影（投影别名省略缺失值、保留显式 null，遍历类型错即拒）；查询描述规范为格式 1、≤1 MiB、最多 256 条件与 256 投影，`describe`/`parse` 往返，拒绝未知/非法/重复/超额声明；执行对候选数、匹配行与拷贝载荷设限，超限显式拒绝并在 `Stats` 上报。
+- 运行中存储为在途读者保留旧载荷；重开须在双声明下校验原生 root 与全部当前文档后才发布演进或清理未引用载荷，未知绑定、缺失当前载荷、原生枚举失败或触及原生查询容量上限均中止清理（不将截断列表视为完整），旧正文回收后仍保留修订栅栏。
+- 公开错误位置 `parts` 为解码后路径段而非指针串，领域 patch 故障保留操作索引与 Radicula 错误码。首个载体仅认证单根写者在本地 redb + 原生 SQLite 控制元数据上的组合，不承诺多写者根或其他后端等价性。
+
+### 源码与词汇纪律
+
+- 源码禁止任何注释；通过清晰命名、类型、模块与测试表达语义。仓库散文仅限于获准的根目录文档；发布说明存于 Depot。
+- 词汇增量随实现共存；仅在 `ectropy.toml` 注册真实复合产品词素，不维护平行源码术语表。
+- 公开语义变更须在同一次变更中更新本宪章并运行 `plumb affirm --write` 重新确认。
+
+## Non-goals
+
+- **认证与身份策略**：认证止步于 Keel 之前；调用方证明凭据并注入单个活跃身份行 id 作为 `Operator`，Keel 永不介入登录、密码、会话、找回、OIDC 或产品身份策略。
+- **库级配置与环境发现**：`keel` 库不读配置文件、不发现路径、不知晓环境变量；调用方自行构造 `Estate`、打开 `Wire`、选择监听值并传入，仅可执行程序处理命令行标志与环境变量。
+- **存储重置与文本查询语言**：`Postgres` 适配器不暴露 schema 重置操作（空置测试库须在 Keel 外部准备）；任何包均不添加文本查询语言，引擎亦不解析查询文本。
+- **运维面依赖与超租约占位**：产品不得依赖 `/-/keel`，业务截止期须保留为产品字段；超出租约的占位语义由产品自行建模。
+- **外部计算引擎与跨库承诺**：`keel-column` 不引入 DataFusion，不提供跨库 join 或查询优化器；`keel-document` 不提供跨文档快照、历史正文读 API 或多写者根承诺。
+- **手工发布与主干直提**：绝不手工发布 crate（绕过 wharf 将缺失分发记录），亦不在 `main` 分支直接提交。
+
+## Authorities
+
+- **工作区布局（以 `plumb.toml` 为准）**：
+  - `crates/keel`：模型编译器、运行时引擎、适配器与 HTTP 投影。
+  - `crates/api`：`keel-api` 二进制及与 CLI 共享的存储打开与仪式。
+  - `crates/cli`：`keel` 运维 CLI。
+  - `crates/macro`：资源声明宏。
+  - `crates/gate`、`crates/relay`：调用方空间的默认凭据与 webhook 包。
+  - `crates/blob`、`crates/column`、`crates/document`：对象目录、Parquet 列存与 redb 文档扩展包。
+  - `Cargo.toml`、`Cargo.lock`：Rust 工作区锚点。
+  - `Containerfile`：`keel-api` 镜像构建文件，构建上下文仅含本文件与同目录 `keel-api` 二进制，不烘焙任何配置。
+  - `docker-compose.yml`：本地手动调试用 PostgreSQL，无测试依赖。
+  - `.cargo`：`perish` registry 配置。
+  - `.runseal`：已提交的惰性 Runseal 资源（由 `deno fmt` 与 `deno check` 守卫）。
+- **发布与分发权威（`plumb.toml [release]`）**：
+  - 发布权威为 `https://releases.keel.perish.uk`，无内置 skill（`skill = false`），遵循 `plumb release --help` 生命周期。
+  - wharf 按依赖顺序将 `keel-macro`、`keel`、`keel-relay`、`keel-blob`、`keel-column`、`keel-document`、`keel-gate` 发布至 `perish` registry（`cargo.perish.uk`）并逐个从索引回读确认；重跑仅补发缺失项。
+  - 同一 marker 携带多平台 `keel` CLI 与仅限 Linux（`install = false`）的 `keel-api`，并由根 `Containerfile` 构建推送 `ghcr.io/perishlab/keel:<version>`。
+  - 稳定版本在打下一个 marker 前须在 Depot 补齐双语变更日志；无调用方迁移也须显式声明。
+
+## Verification
+
+- 每次提交由 `plumb configuration install` 投影的 git hook 经 `plumb guard` 证明；落盘前须通过完整本地门禁：
 
 ```sh
 cargo fmt --all --check
@@ -444,24 +116,11 @@ plumb doctor .
 ectropy .
 ```
 
-- The L2 contracts are `cargo test -p keel --test route` and
-  `cargo test -p keel-gate --test forge`; they drive the Router in process.
-- Issue-led work is delivered through its Concord Member after the complete
-  local guard is green; `plumb land` lands only work no Issue carries.
+- L2 进程内路由契约测试：`cargo test -p keel --test route` 与 `cargo test -p keel-gate --test forge`。
+- 宪章或公开语义改动须执行 `plumb affirm --write` 更新 `.plumb/affirmed.toml`，并确认 `plumb doctor .` 无 `document.charter-skeleton`、`document.unstructured-whitelist`、`document.bailiwick-indexed`、`structure.seat-affirmed` 或 `unknown to the skeleton` 告警。
 
-## Release
+## Exit
 
-- wharf publishes `keel-macro`, `keel`, `keel-relay`, `keel-blob`,
-  `keel-column`, `keel-gate`, and `keel-document` to the `perish` registry at
-  `cargo.perish.uk`, in dependency order, reading each one back from the
-  index. The same marker carries the `keel` CLI for every target and
-  `keel-api` for Linux only, outside the installed manager, as the image
-  `ghcr.io/perishlab/keel:<version>` built from the root `Containerfile`.
-  Keel declares no skill; its release authority carries the distribution
-  record wharf keeps for every marker.
-- A release follows Plumb's lifecycle (`plumb release --help`); wharf
-  publishes it, and a rerun publishes only what is missing.
-- A stable version owes its bilingual changelog on Depot before the next marker
-  is stamped. A release with no caller migration still says so explicitly.
-- Never publish a crate by hand. A crate published outside wharf leaves no
-  distribution record.
+- 严禁在 `main` 上提交；须在主题分支或 Concord Member 上开发。
+- Issue 驱动的变更须在完整本地门禁全绿后经其 Concord Member 交付；`plumb land` 仅用于无 Issue 承载的工作。
+- 退出前须确认：所有受影响技术约束已回写本宪章并经 `plumb affirm --write` 确认，工作区仅含预期变更且无未跟踪残留，本地提交携带有效 `Plumb-Guard-Proof` 尾注。
