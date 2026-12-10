@@ -1,0 +1,45 @@
+const limit: usize = 0x1fffffffffffffff
+const zero: u64 = 0
+
+pub struct Arena {
+    cells: List<u64>
+}
+
+pub fn open(room: usize) -> Option<Arena> {
+    early room > limit => Option.none
+    let cells = List.filled(room, zero)
+    early cells.len() != room => Option.none
+    Option.some(Arena { cells })
+}
+
+pub fn grow(prior: &Arena, room: usize, used: usize) -> Option<Arena> {
+    early room < prior.cells.len() || used > prior.cells.len() => Option.none
+    let next = open(room)?
+    for index in 0..used {
+        next.cells[index] = prior.cells[index]
+    }
+    Option.some(next)
+}
+
+Arena : Self {
+    pub fn limit(self: &Self) -> usize {
+        self.cells.len()
+    }
+    pub fn at(self: &Self, index: usize) -> u64 {
+        self.cells[index]
+    }
+    pub fn set(self: &var Self, index: usize, value: u64) {
+        self.cells[index] = value
+    }
+    pub fn has(self: &Self, used: usize, value: u64) -> bool {
+        for index in 0..used {
+            early self.cells[index] == value => true
+        }
+        false
+    }
+    pub fn trim(self: &var Self, head: usize, used: usize) {
+        for index in 0..(used - head) {
+            self.cells[index] = self.cells[head + index]
+        }
+    }
+}
