@@ -1,0 +1,220 @@
+import keel.seal
+import keel.tree.{branch, frame, leaf, order}
+
+pub struct Graft {
+    pub mode: u64
+    pub at: u64
+    pub left: u64
+    pub right: u64
+    pub from: u64
+    pub till: u64
+}
+
+Graft : Copy {}
+
+struct Aim {
+    kind: u64
+    value: u64
+}
+
+Aim : Copy {}
+
+Graft : Self {
+    pub fn tally(self: &Self, count: u64) -> u64 {
+        early self.mode == 2 => count + 1
+        early self.mode == 3 => count - 1
+        count
+    }
+    fn source(self: &Self, index: u64) -> u64 {
+        early self.mode == 1 && index == self.at => order.Bound.fresh.raw()
+        early self.mode == 2 && index == self.at => order.Bound.fresh.raw()
+        early self.mode == 2 && index > self.at => index - 1
+        early self.mode == 3 && index >= self.at => index + 1
+        index
+    }
+    fn route(self: &Self, index: u64) -> Aim {
+        early self.mode == 0 && index == self.at => Aim { kind: 1, value: self.left }
+        early self.mode == 1 && index == self.at => Aim { kind: 1, value: self.left }
+        early self.mode == 1 && index == self.at + 1 => Aim { kind: 1, value: self.right }
+        early self.mode == 2 && index == self.at => Aim { kind: 1, value: self.left }
+        early self.mode == 2 && index == self.at + 1 => Aim { kind: 1, value: self.right }
+        early self.mode == 2 && index > self.at + 1 => Aim { kind: 0, value: index - 1 }
+        early self.mode == 3 && index == self.at => Aim { kind: 1, value: self.left }
+        early self.mode == 3 && index > self.at => Aim { kind: 0, value: index + 1 }
+        Aim { kind: 0, value: index }
+    }
+    fn aim(self: &Self, bin: &frame.Bin, index: u64) -> u64 {
+        const item = self.route(index)
+        early item.kind == 1 => item.value
+        branch.Spot { index: item.value.as<usize>() }.child(&bin.body)
+    }
+    fn length(self: &Self, bin: &frame.Bin, index: u64) -> usize {
+        const source = self.source(index)
+        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.stem.raw()].as<usize>()
+        branch.Spot { index: source.as<usize>() }.length(&bin.body)
+    }
+    fn glyph(self: &Self, bin: &frame.Bin, index: u64, at: usize) -> u8 {
+        const source = self.source(index)
+        early source == order.Bound.fresh.raw() => bin.memo[order.Desk.stem.raw() + at]
+        branch.Spot { index: source.as<usize>() }.glyph(&bin.body, at)
+    }
+    fn fresh(self: &Self, bin: &var frame.Bin, length: usize) -> usize {
+        early self.mode > 3 || length == 0 => 0
+        (&var bin.hold[..length]).copy(&bin.memo[order.Desk.stem.raw()..order.Desk.stem.raw() + length])
+        length
+    }
+    fn pull(self: &Self, bin: &var frame.Bin, index: u64) -> usize {
+        const source = self.source(index)
+        const length = self.length(bin, index)
+        early source == order.Bound.fresh.raw() => self.fresh(bin, length)
+        branch.Spot { index: source.as<usize>() }.quote(&bin.body, &var bin.hold)
+    }
+    fn stash(self: &Self, bin: &var frame.Bin, index: u64) -> usize {
+        const length = self.pull(bin, index)
+        early length == 0 => 0
+        (&var bin.memo[order.Desk.scratch.raw()..order.Desk.scratch.raw() + length]).copy(&bin.hold[..length])
+        length
+    }
+    fn prefix(self: &Self, bin: &var frame.Bin) -> usize {
+        early self.till <= self.from => 0
+        const length = self.stash(bin, self.from)
+        const last = self.pull(bin, self.till - 1)
+        let index: usize = 0
+        let live = true
+        loop {
+            early !live || index >= length || index >= last => break
+            live = bin.memo[order.Desk.scratch.raw() + index] == bin.hold[index]
+            early !live => continue
+            index += 1
+        }
+        index
+    }
+    fn measure(self: &Self, bin: &frame.Bin, prefix: usize) -> usize {
+        let total = 8 + prefix + ((self.till - self.from + 1) * 8).as<usize>()
+        let index = self.from
+        loop {
+            early index >= self.till => break
+            total = total + 2 + self.length(bin, index) - prefix
+            index += 1
+        }
+        total
+    }
+    pub fn fits(self: &Self, bin: &var frame.Bin) -> bool {
+        early self.till < self.from => false
+        const count = (self.till - self.from).as<usize>()
+        const prefix = self.prefix(bin)
+        const end = self.measure(bin, prefix)
+        end + count * 2 <= bin.peer.len()
+    }
+    fn weight(self: &Self, bin: &frame.Bin) -> usize {
+        let total: usize = 0
+        let index = self.from
+        loop {
+            early index >= self.till => break
+            total = total + 12 + self.length(bin, index)
+            index += 1
+        }
+        total
+    }
+    fn half(self: &Self, bin: &frame.Bin) -> u64 {
+        const goal = self.weight(bin) / 2
+        let seen: usize = 0
+        let index = self.from + 1
+        loop {
+            early index + 2 >= self.till => break
+            seen = seen + 12 + self.length(bin, index - 1)
+            early seen >= goal => break
+            index += 1
+        }
+        index
+    }
+    fn pair(self: &Self, bin: &var frame.Bin, mid: u64) -> bool {
+        const left = Graft { till: mid, ..*self }
+        const right = Graft { from: mid + 1, ..*self }
+        left.fits(bin) && right.fits(bin)
+    }
+    pub fn pivot(self: &Self, bin: &var frame.Bin) -> u64 {
+        early self.till < self.from + 3 => 0
+        const mid = self.half(bin)
+        early self.pair(bin, mid) => mid
+        let left = mid
+        loop {
+            early left <= self.from + 1 => break
+            left -= 1
+            early self.pair(bin, left) => break
+        }
+        early self.pair(bin, left) => left
+        let right = mid
+        loop {
+            early right + 2 >= self.till => break
+            right += 1
+            early self.pair(bin, right) => break
+        }
+        early self.pair(bin, right) => right
+        0
+    }
+    fn plant(self: &Self, bin: &var frame.Bin, prefix: usize) {
+        early self.mode > 3 || prefix == 0
+        (&var bin.peer[8..8 + prefix]).copy(&bin.memo[order.Desk.scratch.raw()..order.Desk.scratch.raw() + prefix])
+    }
+    fn etch(self: &Self, bin: &var frame.Bin, index: u64, at: usize) {
+        const prefix = order.prefix(&bin.peer)
+        const suffix = self.length(bin, index) - prefix
+        seal.write(&var bin.peer, at, suffix.as<u64>(), 2)
+        for step in 0..suffix {
+            bin.peer[at + 2 + step] = self.glyph(bin, index, prefix + step)
+        }
+    }
+    pub fn into(self: &Self, bin: &var frame.Bin) -> u64 {
+        early self.till < self.from => order.Tone.fault.raw()
+        const count = (self.till - self.from).as<usize>()
+        const prefix = self.prefix(bin)
+        const end = self.measure(bin, prefix)
+        early end + count * 2 > bin.peer.len() => order.Tone.full.raw()
+        leaf.wipe(&var bin.peer)
+        seal.write(&var bin.peer, 2, prefix.as<u64>(), 2)
+        self.plant(bin, prefix)
+        let cursor = 8 + prefix
+        let child: u64 = 0
+        const guard = self.till - self.from + 1
+        loop {
+            early child >= guard => break
+            const page = self.aim(bin, self.from + child)
+            seal.write(&var bin.peer, cursor, page, 8)
+            cursor += 8
+            child += 1
+        }
+        let local: usize = 0
+        let index = self.from
+        loop {
+            early index >= self.till => break
+            self.etch(bin, index, cursor)
+            seal.write(&var bin.peer, order.cell(bin.peer.len(), local), cursor.as<u64>(), 2)
+            cursor = cursor + 2 + self.length(bin, index) - prefix
+            local += 1
+            index += 1
+        }
+        seal.write(&var bin.peer, 0, count.as<u64>(), 2)
+        seal.write(&var bin.peer, 4, end.as<u64>(), 2)
+        seal.write(&var bin.peer, 6, order.Bound.inner.raw(), 2)
+        bin.path[frame.Lane.pick.raw()] = 1
+        bin.path[frame.Lane.used.raw()] = bin.peer.len().as<u64>()
+        order.Tone.pass.raw()
+    }
+    pub fn quote(self: &Self, bin: &var frame.Bin, index: u64) -> u64 {
+        const length = self.pull(bin, index)
+        const target = order.Desk.scratch.raw() + 1024
+        leaf.paste(&var bin.memo[target..], &bin.hold, length)
+        bin.path[frame.Lane.note.raw()] = length.as<u64>()
+        order.Tone.pass.raw()
+    }
+    pub fn restore(self: &Self, bin: &var frame.Bin) -> u64 {
+        early self.mode > 3 => order.Tone.fault.raw()
+        const length = bin.path[frame.Lane.note.raw()].as<usize>()
+        const from = order.Desk.scratch.raw() + 1024
+        leaf.paste(&var bin.hold, &bin.memo[from..], length)
+        leaf.paste(&var bin.memo[order.Desk.stem.raw()..], &bin.hold, length)
+        bin.path[frame.Lane.stem.raw()] = length.as<u64>()
+        order.Tone.pass.raw()
+    }
+}

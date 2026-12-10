@@ -1,0 +1,170 @@
+import keel.root.meta
+import keel.seal
+import keel.tree.{leaf, order}
+
+pub struct Spot {
+    pub index: usize
+}
+
+Spot : Copy {}
+
+struct Step {
+    from: usize
+    till: usize
+}
+
+Step : Copy {}
+
+struct Mark {
+    left: usize
+    right: usize
+}
+
+Mark : Copy {}
+
+Spot : Self {
+    pub fn child(self: &Self, body: &[u8]) -> u64 {
+        const base = 8 + order.prefix(body)
+        seal.read(body, base + self.index * 8, 8)
+    }
+    pub fn length(self: &Self, body: &[u8]) -> usize {
+        const off = seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+        order.prefix(body) + seal.read(body, off, 2).as<usize>()
+    }
+    pub fn quote(self: &Self, body: &[u8], into: &var [u8]) -> usize {
+        const prefix = order.prefix(body)
+        const off = seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+        const suffix = seal.read(body, off, 2).as<usize>()
+        const size = prefix + suffix
+        early size > into.len() => 0
+        leaf.paste(&var into, &body[8..], prefix)
+        leaf.paste(&var into[prefix..], &body[off + 2..], suffix)
+        size
+    }
+    pub fn glyph(self: &Self, body: &[u8], at: usize) -> u8 {
+        const prefix = order.prefix(body)
+        early at < prefix => body[8 + at]
+        const off = seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+        body[off + 2 + at - prefix]
+    }
+    fn relate(self: &Self, body: &[u8], key: &[u8]) -> i64 {
+        const prefix = order.prefix(body)
+        const cut = order.least(key.len(), prefix)
+        const head = order.rank(&key[..cut], &body[8..8 + cut])
+        early head != 0 => head
+        early key.len() < prefix => -1
+        const off = seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+        const suffix = seal.read(body, off, 2).as<usize>()
+        order.rank(&key[prefix..], &body[off + 2..off + 2 + suffix])
+    }
+    fn slot(self: &Self, body: &[u8], base: usize, end: usize) -> u64 {
+        const off = seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+        early off != base || off + 2 > end => order.Tone.fault.raw()
+        const suffix = seal.read(body, off, 2).as<usize>()
+        early off + 2 + suffix > end => order.Tone.fault.raw()
+        const width = body.len() + 64
+        early order.prefix(body) + suffix > order.key(width) => order.Tone.fault.raw()
+        const left = self.child(body)
+        const right = Spot { index: self.index + 1 }.child(body)
+        early left < meta.slots || left == meta.none => order.Tone.fault.raw()
+        early right < meta.slots || right == meta.none => order.Tone.fault.raw()
+        order.Tone.pass.raw()
+    }
+    fn rising(self: &Self, body: &[u8]) -> u64 {
+        early self.index == 0 => order.Tone.pass.raw()
+        const mark = Mark { left: self.index - 1, right: self.index }
+        early mark.rank(body) >= 0 => order.Tone.fault.raw()
+        order.Tone.pass.raw()
+    }
+}
+
+Mark : Self {
+    fn sign(self: &Self, body: &[u8], index: usize) -> i64 {
+        const left = Spot { index: self.left }
+        const right = Spot { index: self.right }
+        const ahead = left.length(body)
+        const after = right.length(body)
+        early index >= ahead && index >= after => 0
+        early index >= ahead => -1
+        early index >= after => 1
+        const low = left.glyph(body, index)
+        const high = right.glyph(body, index)
+        early low < high => -1
+        early low > high => 1
+        2
+    }
+    fn rank(self: &Self, body: &[u8]) -> i64 {
+        let index: usize = 0
+        let sign: i64 = 2
+        loop {
+            early sign != 2 => break
+            sign = self.sign(body, index)
+            index += 1
+        }
+        sign
+    }
+}
+
+fn nudge(from: usize, till: usize, mid: usize, sign: i64) -> Step {
+    early sign < 0 => Step { from, till: mid }
+    Step { from: mid + 1, till }
+}
+
+pub fn find(body: &[u8], key: &[u8]) -> u64 {
+    let from: usize = 0
+    let till = order.count(body)
+    loop {
+        early from >= till => break
+        const mid = (from + till) / 2
+        const sign = Spot { index: mid }.relate(body, key)
+        const step = nudge(from, till, mid, sign)
+        from = step.from
+        till = step.till
+    }
+    from.as<u64>()
+}
+
+fn shared(body: &[u8]) -> usize {
+    const tally = order.count(body)
+    early tally == 0 => 0
+    const last = tally - 1
+    const head = Spot { index: 0 }
+    const tail = Spot { index: last }
+    const limit = order.least(head.length(body), tail.length(body))
+    let index: usize = 0
+    loop {
+        early index >= limit => break
+        const left = head.glyph(body, index)
+        const right = tail.glyph(body, index)
+        early left != right => break
+        index += 1
+    }
+    index
+}
+
+pub fn check(body: &[u8]) -> u64 {
+    early body.len() < 8 || seal.read(body, 6, 2) != order.Bound.inner.raw() => order.Tone.fault.raw()
+    const tally = order.count(body)
+    const prefix = order.prefix(body)
+    const end = order.end(body)
+    early tally == 0 || tally * 2 > body.len() => order.Tone.fault.raw()
+    const base = 8 + prefix + (tally + 1) * 8
+    early 8 + prefix > body.len() || base > body.len() => order.Tone.fault.raw()
+    early end > body.len() - tally * 2 || base > end => order.Tone.fault.raw()
+    let cursor = base
+    let index: usize = 0
+    let tone = order.Tone.pass.raw()
+    loop {
+        early tone != order.Tone.pass.raw() || index >= tally => break
+        const spot = Spot { index }
+        tone = spot.slot(body, cursor, end)
+        early tone != order.Tone.pass.raw() => continue
+        tone = spot.rising(body)
+        early tone != order.Tone.pass.raw() => continue
+        cursor = cursor + 2 + spot.length(body) - prefix
+        index += 1
+    }
+    early tone != order.Tone.pass.raw() => tone
+    early cursor != end || prefix != shared(body) => order.Tone.fault.raw()
+    order.Tone.pass.raw()
+}

@@ -135,6 +135,9 @@ Epoch : Self {
     pub fn tally(self: &Self) -> map.Count {
         self.pages.tally()
     }
+    pub fn holds(self: &Self, page: u64) -> map.Fault {
+        self.pages.held(page)
+    }
     pub fn valid(self: &Self) -> bool {
         self.pages.valid()
     }
@@ -207,6 +210,22 @@ Epoch : Self {
         early at == self.draft.old.limit() => Status.full
         self.draft.old.set(at, page)
         self.draft.retired += 1
+        Status.none
+    }
+    pub fn shed(self: &var Self, page: u64) -> Status {
+        early self.draft.active == idle => Status.idle
+        const used = self.draft.added
+        let found = used
+        for index in 0..used {
+            early self.draft.fresh.at(index) != page => continue
+            found = index
+            break
+        }
+        early found == used => Status.stale
+        early self.pages.release(page) != map.Fault.none => Status.bound
+        const tail = used - 1
+        self.draft.fresh.set(found, self.draft.fresh.at(tail))
+        self.draft.added = tail
         Status.none
     }
     fn clear(self: &var Self) {

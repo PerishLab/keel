@@ -1,0 +1,138 @@
+import keel.{page, seal, shape}
+import keel.root.meta
+
+pub enum Tone: u64 {
+    pass = 0
+    miss = 1
+    full = 2
+    fault = 3
+    deny = 4
+    lost = 5
+}
+
+Tone : Copy {}
+
+pub enum Bound: u64 {
+    fresh = 0xfffffffffffffffe
+    plain = 1
+    inner = 2
+}
+
+Bound : Copy {}
+
+pub enum Floor: u64 {
+    min = 2
+}
+
+Floor : Copy {}
+
+pub enum Desk: usize {
+    origin = 0
+    data = 1024
+    stem = 33792
+    scratch = 34816
+    park = 36864
+    memo = 53248
+    hop = 24
+}
+
+Desk : Copy {}
+
+pub fn cap(width: usize) -> usize {
+    page.limit(width)
+}
+
+pub fn key(width: usize) -> usize {
+    early width == shape.wide => 1024
+    384
+}
+
+pub fn inline(width: usize) -> usize {
+    early width == shape.wide => 512
+    192
+}
+
+pub fn value(width: usize) -> usize {
+    early width == shape.wide || width == shape.compact => 32768
+    0
+}
+
+pub fn room(width: usize) -> usize {
+    const span = cap(width)
+    early span <= 16 => 0
+    span - 16
+}
+
+pub fn low(width: usize) -> usize {
+    cap(width) / 4
+}
+
+pub fn high(width: usize) -> usize {
+    (cap(width) * 3) / 4
+}
+
+pub fn empty() -> u64 {
+    meta.none
+}
+
+pub fn least(left: usize, right: usize) -> usize {
+    early left > right => right
+    left
+}
+
+pub fn pick(flag: bool, left: u64, right: u64) -> u64 {
+    early flag => left
+    right
+}
+
+pub fn pack(page: u64, slot: u64) -> u64 {
+    (slot << 48) | page
+}
+
+pub fn base(word: u64) -> u64 {
+    word & 0x0000ffffffffffff
+}
+
+pub fn slot(word: u64) -> u64 {
+    word >> 48
+}
+
+pub fn count(body: &[u8]) -> usize {
+    seal.read(body, 0, 2).as<usize>()
+}
+
+pub fn prefix(body: &[u8]) -> usize {
+    seal.read(body, 2, 2).as<usize>()
+}
+
+pub fn end(body: &[u8]) -> usize {
+    seal.read(body, 4, 2).as<usize>()
+}
+
+pub fn used(body: &[u8]) -> usize {
+    end(body) + count(body) * 2
+}
+
+pub fn cell(span: usize, index: usize) -> usize {
+    span - (index + 1) * 2
+}
+
+fn at(left: &[u8], right: &[u8], index: usize) -> i64 {
+    early index >= left.len() && index >= right.len() => 0
+    early index >= left.len() => -1
+    early index >= right.len() => 1
+    early left[index] < right[index] => -1
+    early left[index] > right[index] => 1
+    2
+}
+
+pub fn rank(left: &[u8], right: &[u8]) -> i64 {
+    let index: usize = 0
+    let sign: i64 = 2
+    loop {
+        early sign != 2 => break
+        sign = at(left, right, index)
+        index += 1
+    }
+    sign
+}
