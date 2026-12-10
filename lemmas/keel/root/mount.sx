@@ -1,0 +1,90 @@
+import keel.{place, shape}
+import keel.root.{free, meta}
+
+const blank: u8 = 0
+const first: u64 = 0
+const second: u64 = 1
+
+pub struct Receipt {
+    pub meta: meta.Meta
+    pub slot: u64
+    pub peer: meta.Status
+    pub damaged: bool
+}
+
+Receipt : Copy {}
+
+pub struct Outcome {
+    pub status: meta.Status
+    pub receipt: Receipt
+}
+
+Outcome : Copy {}
+
+pub fn empty() -> Outcome {
+    Outcome {
+        status: meta.Status.empty,
+        receipt: Receipt {
+            meta: meta.zero(),
+            slot: first,
+            peer: meta.Status.empty,
+            damaged: false,
+        },
+    }
+}
+
+fn probe(index: u64, disk: &var place.Place, raw: &var [u8], out: &var meta.Meta) -> meta.Status {
+    const offset = index.as<usize>() * disk.form.page
+    const fault = disk.read(offset, raw)
+    early fault != shape.Fault.none => meta.lift(fault)
+    early meta.blank(raw) => meta.Status.empty
+    meta.unpack(raw, index, disk.form, out)
+}
+
+fn fail(status: meta.Status) -> Outcome {
+    Outcome {
+        status,
+        receipt: Receipt {
+            meta: meta.zero(),
+            slot: first,
+            peer: status,
+            damaged: status != meta.Status.empty,
+        },
+    }
+}
+
+fn pick(item: meta.Meta, index: u64, peer: meta.Status) -> Outcome {
+    const hurt = peer != meta.Status.none && peer != meta.Status.empty
+    Outcome {
+        status: meta.Status.none,
+        receipt: Receipt { meta: item, slot: index, peer, damaged: hurt },
+    }
+}
+
+fn finish(ready: bool, prior: meta.Status, item: meta.Meta, disk: &var place.Place) -> meta.Status {
+    early !ready => prior
+    free.open(item).audit(disk)
+}
+
+pub fn recover(disk: &var place.Place) -> Outcome {
+    early !shape.valid(disk.form) => fail(meta.Status.shape)
+    const pages = (disk.form.span / disk.form.page).as<u64>()
+    early pages <= meta.slots => fail(meta.Status.bound)
+    let raw = List.filled(disk.form.page, blank)
+    let left = meta.zero()
+    let right = meta.zero()
+    const head = probe(first, disk, &var raw, &var left)
+    early meta.hard(head) => fail(head)
+    const tail = probe(second, disk, &var raw, &var right)
+    early meta.hard(tail) => fail(tail)
+    const alpha = finish(head == meta.Status.none, head, left, disk)
+    early meta.hard(alpha) => fail(alpha)
+    const beta = finish(tail == meta.Status.none, tail, right, disk)
+    early meta.hard(beta) => fail(beta)
+    const both = alpha == meta.Status.none && beta == meta.Status.none
+    early both && right.epoch > left.epoch => pick(right, second, meta.Status.none)
+    early both => pick(left, first, meta.Status.none)
+    early alpha == meta.Status.none => pick(left, first, beta)
+    early beta == meta.Status.none => pick(right, second, alpha)
+    fail(meta.worst(alpha, beta))
+}

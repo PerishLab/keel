@@ -1,0 +1,265 @@
+import keel.{place, pool, shape, slot}
+import keel.root.{free, meta, mount}
+import keel.space.{epoch, map}
+
+const blank: u8 = 0
+pub const idle: u8 = 0
+pub const staged: u8 = 1
+pub const synced: u8 = 2
+
+struct State {
+    epoch: u64
+    tree: u64
+    free: u64
+    span: u64
+    capacity: u64
+    lsn: u64
+}
+
+pub struct Gate {
+    pub form: shape.Shape
+    state: State
+    draft: State
+    phase: u8
+    scratch: List<u8>
+}
+
+fn view(state: &State) -> meta.Meta {
+    meta.Meta {
+        epoch: state.epoch,
+        tree: state.tree,
+        free: state.free,
+        span: state.span,
+        capacity: state.capacity,
+        lsn: state.lsn,
+    }
+}
+
+fn clear(key: u64, disk: &var place.Place) {
+    const cells = disk.form.page / disk.form.sector
+    const base = key.as<usize>() * cells
+    for index in 0..cells {
+        disk.mark[base + index] = blank
+    }
+}
+
+fn wipe(key: u64, disk: &var place.Place, status: meta.Status) -> meta.Status {
+    clear(key, disk)
+    status
+}
+
+fn settled(lane: u64, want: meta.Meta, disk: &place.Place) -> meta.Status {
+    early !free.clean(lane, disk) => meta.Status.corrupt
+    const width = disk.form.page
+    const start = lane.as<usize>() * width
+    let found = meta.zero()
+    const status = meta.unpack(&disk.base[start..start + width], lane, disk.form, &var found)
+    early status != meta.Status.none => status
+    early !(&found).matches(want) => meta.Status.corrupt
+    meta.Status.none
+}
+
+fn clean(count: u64, disk: &var place.Place, raw: &var [u8]) -> meta.Status {
+    const width = disk.form.page
+    for index in 0..count {
+        const start = index.as<usize>() * width
+        const fault = disk.read(start, raw)
+        early fault != shape.Fault.none => meta.lift(fault)
+        early !meta.blank(raw) => meta.Status.present
+        early !meta.blank(&disk.base[start..start + width]) => meta.Status.present
+    }
+    meta.Status.none
+}
+
+fn reserve(need: u64, pages: &var map.Map) -> meta.Status {
+    for step in 0..need {
+        const want = meta.slots + step
+        const got = pages.claim()
+        const match = switch got {
+            Option.none => false
+            Option.some(page) => page == want
+        }
+        early !match => meta.Status.bound
+    }
+    meta.Status.none
+}
+
+pub fn format(disk: &var place.Place) -> meta.Status {
+    early !shape.valid(disk.form) => meta.Status.shape
+    const capacity = (disk.form.span / disk.form.page).as<u64>()
+    const need = meta.need(capacity, disk.form.page)
+    early need == 0 || capacity < meta.slots + need => meta.Status.bound
+    let raw = List.filled(disk.form.page, blank)
+    const fresh = clean(capacity, disk, &var raw)
+    early fresh != meta.Status.none => fresh
+    switch map.open(capacity, meta.slots) {
+        Option.none => meta.Status.bound
+        Option.some(pages) => {
+            let table = pages
+            const took = reserve(need, &var table)
+            early took != meta.Status.none => took
+            const item = meta.Meta {
+                epoch: 0,
+                tree: meta.none,
+                free: meta.slots,
+                span: need,
+                capacity,
+                lsn: 0,
+            }
+            const packed = table.pack()
+            const saved = free.open(item).save(disk, &packed)
+            early saved != meta.Status.none => saved
+            const first = disk.sync()
+            early first != shape.Fault.none => meta.lift(first)
+            const solid = free.open(item).solid(disk)
+            early solid != meta.Status.none => solid
+            const wrap = item.pack(disk.form, &var raw)
+            early wrap != meta.Status.none => wrap
+            const wrote = disk.write(0, &raw)
+            early wrote != shape.Fault.none => meta.lift(wrote)
+            const done = disk.sync()
+            early done != shape.Fault.none => wipe(0, disk, meta.lift(done))
+            const check = settled(0, item, disk)
+            early check != meta.Status.none => wipe(0, disk, check)
+            meta.Status.none
+        }
+    }
+}
+
+pub fn open(item: meta.Meta, form: shape.Shape) -> Option<Gate> {
+    early (&item).valid(form) != meta.Status.none => Option.none
+    const base = State {
+        epoch: item.epoch,
+        tree: item.tree,
+        free: item.free,
+        span: item.span,
+        capacity: item.capacity,
+        lsn: item.lsn,
+    }
+    const next = State {
+        epoch: item.epoch,
+        tree: item.tree,
+        free: item.free,
+        span: item.span,
+        capacity: item.capacity,
+        lsn: item.lsn,
+    }
+    Option.some(Gate {
+        form,
+        state: base,
+        draft: next,
+        phase: idle,
+        scratch: List.filled(form.page, blank),
+    })
+}
+
+pub fn attach(report: &var mount.Outcome, disk: &var place.Place) -> Option<Gate> {
+    const out = mount.recover(disk)
+    *report = out
+    early out.status != meta.Status.none => Option.none
+    open(out.receipt.meta, disk.form)
+}
+
+Gate : Self {
+    pub fn active(self: &Self) -> meta.Meta {
+        view(&self.state)
+    }
+    pub fn slot(self: &Self) -> u64 {
+        meta.side(self.state.epoch)
+    }
+    pub fn target(self: &Self) -> u64 {
+        early self.state.epoch == meta.none => meta.side(0)
+        meta.side(self.state.epoch + 1)
+    }
+    pub fn mode(self: &Self) -> u8 {
+        self.phase
+    }
+    fn same(self: &Self, other: shape.Shape) -> bool {
+        const form = self.form
+        form.sector == other.sector && form.page == other.page && form.span == other.span
+    }
+    fn halt(self: &var Self, status: meta.Status) -> meta.Status {
+        self.phase = idle
+        status
+    }
+    fn drop(self: &var Self, lane: u64, disk: &var place.Place, status: meta.Status) -> meta.Status {
+        clear(lane, disk)
+        self.halt(status)
+    }
+    pub fn stage(self: &var Self, next: meta.Meta) -> meta.Status {
+        early self.phase != idle => meta.Status.busy
+        early self.state.epoch == meta.none => meta.Status.bound
+        early next.epoch != self.state.epoch + 1 => meta.Status.stale
+        early next.lsn < self.state.lsn => meta.Status.stale
+        early next.capacity < self.state.capacity => meta.Status.bound
+        const check = (&next).valid(self.form)
+        early check != meta.Status.none => check
+        self.draft.epoch = next.epoch
+        self.draft.tree = next.tree
+        self.draft.free = next.free
+        self.draft.span = next.span
+        self.draft.capacity = next.capacity
+        self.draft.lsn = next.lsn
+        self.phase = staged
+        meta.Status.none
+    }
+    pub fn abort(self: &var Self) -> meta.Status {
+        early self.phase == idle => meta.Status.idle
+        self.phase = idle
+        meta.Status.none
+    }
+    pub fn fence(self: &var Self, disk: &var place.Place) -> meta.Status {
+        early self.phase != staged => meta.Status.order
+        early !self.same(disk.form) => meta.Status.shape
+        early !free.clean(0, disk) || !free.clean(1, disk) => meta.Status.order
+        const fault = disk.sync()
+        early fault != shape.Fault.none => meta.lift(fault)
+        const solid = free.open(view(&self.draft)).solid(disk)
+        early solid != meta.Status.none => solid
+        self.phase = synced
+        meta.Status.none
+    }
+    pub fn flush(self: &var Self, disk: &var place.Place, cache: &var pool.Pool) -> meta.Status {
+        early self.phase != staged => meta.Status.order
+        early !self.same(disk.form) || !self.same(cache.form) => meta.Status.shape
+        early !free.clean(0, disk) || !free.clean(1, disk) => meta.Status.order
+        early cache.dirty(0) || cache.dirty(1) => meta.Status.order
+        const code = cache.sync(disk)
+        early code != slot.Status.none => meta.from(code)
+        const solid = free.open(view(&self.draft)).solid(disk)
+        early solid != meta.Status.none => solid
+        self.phase = synced
+        meta.Status.none
+    }
+    pub fn commit(self: &var Self, disk: &var place.Place) -> meta.Status {
+        early self.phase != synced => meta.Status.order
+        early !self.same(disk.form) => meta.Status.shape
+        const next = view(&self.draft)
+        const lane = meta.side(next.epoch)
+        early lane == self.slot() => meta.Status.order
+        const wrap = next.pack(self.form, &var self.scratch)
+        early wrap != meta.Status.none => self.halt(wrap)
+        const offset = lane.as<usize>() * self.form.page
+        const wrote = disk.write(offset, &self.scratch)
+        early wrote != shape.Fault.none => self.drop(lane, disk, meta.lift(wrote))
+        const done = disk.sync()
+        early done != shape.Fault.none => self.drop(lane, disk, meta.lift(done))
+        const check = settled(lane, next, disk)
+        early check != meta.Status.none => self.drop(lane, disk, check)
+        self.state.epoch = next.epoch
+        self.state.tree = next.tree
+        self.state.free = next.free
+        self.state.span = next.span
+        self.state.capacity = next.capacity
+        self.state.lsn = next.lsn
+        self.phase = idle
+        meta.Status.none
+    }
+    pub fn seal(self: &var Self, disk: &var place.Place, clock: &var epoch.Epoch) -> meta.Status {
+        const status = self.commit(disk)
+        early status != meta.Status.none => status
+        const code = clock.sync(self.state.epoch)
+        early code != epoch.Status.none => meta.Status.stale
+        meta.Status.none
+    }
+}
