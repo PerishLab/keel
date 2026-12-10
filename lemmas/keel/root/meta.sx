@@ -1,0 +1,233 @@
+import keel.{page, seal, shape, slot}
+
+pub const slots: u64 = 2
+pub const none: u64 = 0xffffffffffffffff
+pub const magic: u64 = 0x544f4f524c45454b
+pub const version: u64 = 1
+pub const payload: usize = 80
+
+enum Unit: usize {
+    word = 8
+    prefix = 48
+    bits = 64
+}
+
+enum Spot: usize {
+    magic = 0
+    version = 8
+    sector = 16
+    page = 24
+    epoch = 32
+    tree = 40
+    free = 48
+    span = 56
+    capacity = 64
+    lsn = 72
+}
+
+pub enum Status: usize {
+    none = 0
+    present = 1
+    busy = 2
+    idle = 3
+    stale = 4
+    order = 5
+    empty = 6
+    corrupt = 7
+    bound = 8
+    stray = 9
+    version = 10
+    magic = 11
+    shape = 12
+    fault = 13
+    reject = 14
+}
+
+Status : Copy {}
+
+pub struct Meta {
+    pub epoch: u64
+    pub tree: u64
+    pub free: u64
+    pub span: u64
+    pub capacity: u64
+    pub lsn: u64
+}
+
+Meta : Copy {}
+
+pub fn zero() -> Meta {
+    Meta { epoch: 0, tree: none, free: 0, span: 0, capacity: 0, lsn: 0 }
+}
+
+pub fn side(epoch: u64) -> u64 {
+    epoch % slots
+}
+
+pub fn blank(raw: &[u8]) -> bool {
+    const empty: u8 = 0
+    for index in 0..raw.len() {
+        early raw[index] != empty => false
+    }
+    true
+}
+
+pub fn lift(fault: shape.Fault) -> Status {
+    switch fault {
+        shape.Fault.none => Status.none
+        shape.Fault.reject => Status.reject
+        shape.Fault.align => Status.fault
+        shape.Fault.bound => Status.fault
+    }
+}
+
+pub fn from(code: slot.Status) -> Status {
+    switch code {
+        slot.Status.none => Status.none
+        slot.Status.reject => Status.reject
+        slot.Status.corrupt => Status.corrupt
+        slot.Status.stray => Status.stray
+        slot.Status.bound => Status.bound
+        slot.Status.full => Status.fault
+        slot.Status.miss => Status.fault
+        slot.Status.busy => Status.busy
+        slot.Status.idle => Status.idle
+        slot.Status.under => Status.fault
+        slot.Status.fault => Status.fault
+    }
+}
+
+pub fn fail(flaw: page.Flaw) -> Status {
+    switch flaw {
+        page.Flaw.none => Status.none
+        page.Flaw.size => Status.shape
+        page.Flaw.magic => Status.magic
+        page.Flaw.version => Status.version
+        page.Flaw.stray => Status.stray
+        page.Flaw.role => Status.corrupt
+        page.Flaw.bound => Status.bound
+        page.Flaw.corrupt => Status.corrupt
+    }
+}
+
+pub fn hard(status: Status) -> bool {
+    status == Status.reject || status == Status.fault
+}
+
+pub fn worst(left: Status, right: Status) -> Status {
+    early left.raw() >= right.raw() => left
+    right
+}
+
+pub fn bytes(capacity: u64) -> usize {
+    early capacity == 0 => Unit.prefix.raw()
+    const words = ((capacity - 1) / Unit.bits.raw().as<u64>() + 1).as<usize>()
+    Unit.prefix.raw() + words * Unit.word.raw()
+}
+
+pub fn need(capacity: u64, width: usize) -> u64 {
+    const cap = page.limit(width)
+    early cap == 0 => 0
+    const total = bytes(capacity)
+    ((total - 1) / cap + 1).as<u64>()
+}
+
+fn decode(body: &[u8]) -> Meta {
+    const size = Unit.word.raw()
+    Meta {
+        epoch: seal.read(body, Spot.epoch.raw(), size),
+        tree: seal.read(body, Spot.tree.raw(), size),
+        free: seal.read(body, Spot.free.raw(), size),
+        span: seal.read(body, Spot.span.raw(), size),
+        capacity: seal.read(body, Spot.capacity.raw(), size),
+        lsn: seal.read(body, Spot.lsn.raw(), size),
+    }
+}
+
+Meta : Self {
+    pub fn valid(self: &Self, form: shape.Shape) -> Status {
+        early !shape.valid(form) => Status.shape
+        const pages = (form.span / form.page).as<u64>()
+        early pages <= slots => Status.bound
+        early self.capacity <= slots || self.capacity > pages => Status.bound
+        const least = need(self.capacity, form.page)
+        early least == 0 || self.span < least => Status.bound
+        early self.free < slots || self.span > self.capacity => Status.bound
+        early self.free > self.capacity - self.span => Status.bound
+        early self.tree == none => Status.none
+        early self.tree < slots || self.tree >= self.capacity => Status.bound
+        const stop = self.free + self.span
+        early self.tree >= self.free && self.tree < stop => Status.bound
+        Status.none
+    }
+    fn encode(self: &Self, form: shape.Shape, into: &var [u8]) {
+        const size = Unit.word.raw()
+        seal.write(into, Spot.magic.raw(), magic, size)
+        seal.write(into, Spot.version.raw(), version, size)
+        seal.write(into, Spot.sector.raw(), form.sector.as<u64>(), size)
+        seal.write(into, Spot.page.raw(), form.page.as<u64>(), size)
+        seal.write(into, Spot.epoch.raw(), self.epoch, size)
+        seal.write(into, Spot.tree.raw(), self.tree, size)
+        seal.write(into, Spot.free.raw(), self.free, size)
+        seal.write(into, Spot.span.raw(), self.span, size)
+        seal.write(into, Spot.capacity.raw(), self.capacity, size)
+        seal.write(into, Spot.lsn.raw(), self.lsn, size)
+    }
+    pub fn matches(self: &Self, other: Meta) -> bool {
+        early self.epoch != other.epoch || self.tree != other.tree => false
+        early self.free != other.free || self.span != other.span => false
+        self.capacity == other.capacity && self.lsn == other.lsn
+    }
+    pub fn pack(self: &Self, form: shape.Shape, into: &var [u8]) -> Status {
+        const check = self.valid(form)
+        early check != Status.none => check
+        early into.len() != form.page => Status.shape
+        const blank: u8 = 0
+        let body = List.filled(payload, blank)
+        self.encode(form, &var body)
+        const stamp = page.Stamp {
+            role: page.Role.meta,
+            page: side(self.epoch),
+            epoch: self.epoch,
+            lsn: self.lsn,
+        }
+        fail(page.pack(stamp, &body, into))
+    }
+}
+
+fn inspect(body: &[u8], form: shape.Shape, head: page.Head, out: &var Meta) -> Status {
+    const size = Unit.word.raw()
+    early seal.read(body, Spot.magic.raw(), size) != magic => Status.magic
+    early seal.read(body, Spot.version.raw(), size) != version => Status.version
+    const sector = seal.read(body, Spot.sector.raw(), size).as<usize>()
+    const width = seal.read(body, Spot.page.raw(), size).as<usize>()
+    early sector != form.sector || width != form.page => Status.shape
+    const item = decode(body)
+    early item.epoch != head.epoch || item.lsn != head.lsn => Status.corrupt
+    early side(item.epoch) != head.page => Status.stray
+    const check = item.valid(form)
+    early check != Status.none => check
+    *out = item
+    Status.none
+}
+
+pub fn unpack(raw: &[u8], expect: u64, form: shape.Shape, out: &var Meta) -> Status {
+    early !shape.valid(form) || raw.len() != form.page => Status.shape
+    early expect >= slots => Status.bound
+    let head = slot.zero(form.page)
+    const flaw = page.unpack(raw, expect, &var head)
+    early flaw != page.Flaw.none => fail(flaw)
+    early head.role != page.Role.meta => Status.corrupt
+    early head.used != payload => Status.corrupt
+    const end = page.header + payload
+    inspect(&raw[page.header..end], form, head, out)
+}
+
+pub fn tree(raw: &[u8], expect: u64, limit: u64) -> Status {
+    let head = slot.zero(raw.len())
+    const flaw = page.unpack(raw, expect, &var head)
+    early flaw != page.Flaw.none => Status.corrupt
+    const leaf = head.role == page.Role.leaf || head.role == page.Role.branch
+    early !leaf || head.epoch > limit => Status.corrupt
+    Status.none
+}

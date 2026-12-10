@@ -1,0 +1,187 @@
+import keel.{page, place, pool, shape, slot}
+import keel.root.meta
+import keel.space.map
+
+const blank: u8 = 0
+
+pub struct Image {
+    pub meta: meta.Meta
+}
+
+Image : Copy {}
+
+pub fn open(item: meta.Meta) -> Image {
+    Image { meta: item }
+}
+
+pub fn clean(key: u64, disk: &place.Place) -> bool {
+    const cells = disk.form.page / disk.form.sector
+    const base = key.as<usize>() * cells
+    for index in 0..cells {
+        early disk.mark[base + index] != blank => false
+    }
+    true
+}
+
+fn min(left: usize, right: usize) -> usize {
+    early left < right => left
+    right
+}
+
+fn check(pages: &map.Map, item: meta.Meta) -> meta.Status {
+    const count = pages.tally()
+    early count.capacity != item.capacity || count.reserved < meta.slots => meta.Status.corrupt
+    for step in 0..item.span {
+        early pages.held(item.free + step) != map.Fault.none => meta.Status.corrupt
+    }
+    early item.tree == meta.none => meta.Status.none
+    early pages.held(item.tree) != map.Fault.none => meta.Status.corrupt
+    meta.Status.none
+}
+
+Image : Self {
+    fn write(self: &Self, disk: &var place.Place, raw: &[u8], step: u64) -> meta.Status {
+        const cap = page.limit(disk.form.page)
+        const index = step.as<usize>()
+        const start = index * cap
+        const stop = min(start + cap, raw.len())
+        const key = self.meta.free + step
+        let frame = List.filled(disk.form.page, blank)
+        const stamp = page.Stamp {
+            role: page.Role.free,
+            page: key,
+            epoch: self.meta.epoch,
+            lsn: self.meta.lsn,
+        }
+        const flaw = page.pack(stamp, &raw[start..stop], &var frame)
+        early flaw != page.Flaw.none => meta.fail(flaw)
+        const offset = key.as<usize>() * disk.form.page
+        meta.lift(disk.write(offset, &frame))
+    }
+    pub fn save(self: &Self, disk: &var place.Place, raw: &[u8]) -> meta.Status {
+        const valid = self.meta.valid(disk.form)
+        early valid != meta.Status.none => valid
+        early raw.len() != meta.bytes(self.meta.capacity) => meta.Status.bound
+        const need = meta.need(self.meta.capacity, disk.form.page)
+        for step in 0..need {
+            const status = self.write(disk, raw, step)
+            early status != meta.Status.none => status
+        }
+        meta.Status.none
+    }
+    pub fn stage(self: &Self, disk: &var place.Place, cache: &var pool.Pool, raw: &[u8]) -> meta.Status {
+        const valid = self.meta.valid(disk.form)
+        early valid != meta.Status.none => valid
+        early raw.len() != meta.bytes(self.meta.capacity) => meta.Status.bound
+        const cap = page.limit(disk.form.page)
+        const need = meta.need(self.meta.capacity, disk.form.page)
+        for step in 0..need {
+            const index = step.as<usize>()
+            const start = index * cap
+            const stop = min(start + cap, raw.len())
+            const key = self.meta.free + step
+            const stamp = page.Stamp {
+                role: page.Role.free,
+                page: key,
+                epoch: self.meta.epoch,
+                lsn: self.meta.lsn,
+            }
+            const born = cache.create(disk, stamp)
+            early born != slot.Status.none => meta.from(born)
+            const wrote = cache.write(key, &raw[start..stop])
+            const drop = cache.unpin(key)
+            early wrote != slot.Status.none => meta.from(wrote)
+            early drop != slot.Status.none => meta.from(drop)
+        }
+        meta.Status.none
+    }
+    fn slice(self: &Self, raw: &[u8], key: u64, into: &var [u8]) -> meta.Status {
+        let head = slot.zero(raw.len())
+        const flaw = page.unpack(raw, key, &var head)
+        early flaw != page.Flaw.none => meta.Status.corrupt
+        early head.role != page.Role.free || head.epoch > self.meta.epoch => meta.Status.corrupt
+        early head.used != into.len() => meta.Status.corrupt
+        meta.fail(page.copy(raw, head.used, into))
+    }
+    fn fetch(self: &Self, disk: &var place.Place, out: &var [u8]) -> meta.Status {
+        const width = disk.form.page
+        const cap = page.limit(width)
+        const need = meta.need(self.meta.capacity, width)
+        let raw = List.filled(width, blank)
+        let cursor: usize = 0
+        for step in 0..need {
+            const key = self.meta.free + step
+            const fault = disk.read(key.as<usize>() * width, &var raw)
+            early fault != shape.Fault.none => meta.lift(fault)
+            const want = min(cap, out.len() - cursor)
+            const status = self.slice(&raw, key, &var out[cursor..cursor + want])
+            early status != meta.Status.none => status
+            cursor += want
+        }
+        early cursor != out.len() => meta.Status.corrupt
+        meta.Status.none
+    }
+    fn base(self: &Self, disk: &place.Place, out: &var [u8]) -> meta.Status {
+        const width = disk.form.page
+        const cap = page.limit(width)
+        const need = meta.need(self.meta.capacity, width)
+        let cursor: usize = 0
+        for step in 0..need {
+            const key = self.meta.free + step
+            early !clean(key, disk) => meta.Status.corrupt
+            const start = key.as<usize>() * width
+            const want = min(cap, out.len() - cursor)
+            const status = self.slice(&disk.base[start..start + width], key, &var out[cursor..cursor + want])
+            early status != meta.Status.none => status
+            cursor += want
+        }
+        early cursor != out.len() => meta.Status.corrupt
+        meta.Status.none
+    }
+    pub fn load(self: &Self, disk: &var place.Place) -> Option<map.Map> {
+        early self.meta.valid(disk.form) != meta.Status.none => Option.none
+        let body = List.filled(meta.bytes(self.meta.capacity), blank)
+        early self.fetch(disk, &var body) != meta.Status.none => Option.none
+        const state = map.unpack(&body)?
+        early check(&state, self.meta) != meta.Status.none => Option.none
+        Option.some(state)
+    }
+    pub fn verify(self: &Self, disk: &var place.Place) -> meta.Status {
+        const valid = self.meta.valid(disk.form)
+        early valid != meta.Status.none => valid
+        let body = List.filled(meta.bytes(self.meta.capacity), blank)
+        const status = self.fetch(disk, &var body)
+        early status != meta.Status.none => status
+        switch map.unpack(&body) {
+            Option.none => meta.Status.corrupt
+            Option.some(state) => check(&state, self.meta)
+        }
+    }
+    pub fn audit(self: &Self, disk: &var place.Place) -> meta.Status {
+        const status = self.verify(disk)
+        early status != meta.Status.none => status
+        early self.meta.tree == meta.none => meta.Status.none
+        const width = disk.form.page
+        let raw = List.filled(width, blank)
+        const fault = disk.read(self.meta.tree.as<usize>() * width, &var raw)
+        early fault != shape.Fault.none => meta.lift(fault)
+        meta.tree(&raw, self.meta.tree, self.meta.epoch)
+    }
+    pub fn solid(self: &Self, disk: &place.Place) -> meta.Status {
+        const valid = self.meta.valid(disk.form)
+        early valid != meta.Status.none => valid
+        let body = List.filled(meta.bytes(self.meta.capacity), blank)
+        const status = self.base(disk, &var body)
+        early status != meta.Status.none => status
+        const mapped = switch map.unpack(&body) {
+            Option.none => meta.Status.corrupt
+            Option.some(state) => check(&state, self.meta)
+        }
+        early mapped != meta.Status.none => mapped
+        early self.meta.tree == meta.none => meta.Status.none
+        early !clean(self.meta.tree, disk) => meta.Status.corrupt
+        const width = disk.form.page
+        const start = self.meta.tree.as<usize>() * width
+        meta.tree(&disk.base[start..start + width], self.meta.tree, self.meta.epoch)
+    }
+}
