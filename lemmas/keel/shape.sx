@@ -1,0 +1,60 @@
+pub const grain: usize = 512
+pub const compact: usize = 4096
+pub const wide: usize = 16384
+
+pub enum Fault {
+    none
+    bound
+    align
+    reject
+}
+
+Fault : Copy {}
+
+pub enum Kind: usize {
+    idle = 0
+    read = 1
+    write = 2
+    sync = 3
+    crash = 4
+    tear = 5
+    rot = 6
+}
+
+Kind : Copy {}
+
+pub fn code(kind: Kind) -> usize {
+    kind.raw()
+}
+
+pub struct Shape {
+    pub sector: usize
+    pub page: usize
+    pub span: usize
+}
+
+Shape : Copy {}
+
+fn sector(size: usize) -> bool {
+    size == grain || size == compact
+}
+
+fn page(size: usize) -> bool {
+    size == compact || size == wide
+}
+
+pub fn valid(shape: Shape) -> bool {
+    early !sector(shape.sector) => false
+    early !page(shape.page) => false
+    early shape.page % shape.sector != 0 => false
+    early shape.span == 0 => false
+    shape.span % shape.page == 0
+}
+
+pub fn check(shape: Shape, at: usize, span: usize) -> Fault {
+    early at % shape.sector != 0 => Fault.align
+    early span % shape.sector != 0 => Fault.align
+    early at > shape.span => Fault.bound
+    early span > shape.span - at => Fault.bound
+    Fault.none
+}

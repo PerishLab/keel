@@ -1,0 +1,168 @@
+import keel.shape
+
+const blank: u8 = 0
+
+pub struct Ftl {
+    pub wait: usize
+    pub kind: usize
+    pub at: usize
+    pub extra: usize
+}
+
+Ftl : Copy {}
+
+pub struct Place {
+    pub form: shape.Shape
+    pub base: List<u8>
+    pub draft: List<u8>
+    pub mark: List<u8>
+    pub ftl: Ftl
+}
+
+fn planned(kind: usize) -> bool {
+    early kind == shape.code(shape.Kind.crash) => true
+    early kind == shape.code(shape.Kind.tear) => true
+    kind == shape.code(shape.Kind.rot)
+}
+
+pub fn open(spec: shape.Shape) -> Option<Place> {
+    early !shape.valid(spec) => Option.none
+    const span = spec.span
+    Option.some(Place {
+        form: spec,
+        base: List.filled(span, blank),
+        draft: List.filled(span, blank),
+        mark: List.filled(span / spec.sector, blank),
+        ftl: Ftl { wait: 0, kind: shape.code(shape.Kind.idle), at: 0, extra: 0 },
+    })
+}
+
+Place : Self {
+    fn count(self: &var Self) -> usize {
+        self.ftl.wait -= 1
+        early self.ftl.wait != 0 => shape.code(shape.Kind.idle)
+        self.ftl.kind
+    }
+    fn decay(self: &var Self, lane: shape.Kind) -> usize {
+        early self.ftl.wait == 0 => shape.code(shape.Kind.idle)
+        const armed = self.ftl.kind
+        early planned(armed) => self.count()
+        early armed == shape.code(lane) => self.count()
+        shape.code(shape.Kind.idle)
+    }
+    fn wipe(self: &var Self, fault: shape.Fault) -> shape.Fault {
+        self.crash()
+        fault
+    }
+    fn peek(self: &Self) -> shape.Fault {
+        early self.ftl.at >= self.form.span => shape.Fault.bound
+        shape.Fault.none
+    }
+    fn fit(self: &Self, at: usize, kept: usize) -> shape.Fault {
+        const spec = self.form
+        const cells = spec.page / spec.sector
+        early at % spec.page != 0 => shape.Fault.align
+        early kept == 0 || kept >= cells => shape.Fault.bound
+        shape.check(spec, at, spec.page)
+    }
+    fn ready(self: &Self, hit: usize) -> shape.Fault {
+        early hit == shape.code(shape.Kind.rot) => self.peek()
+        early hit == shape.code(shape.Kind.tear) => self.fit(self.ftl.at, self.ftl.extra)
+        shape.Fault.none
+    }
+    fn inject(self: &var Self, hit: usize) -> shape.Fault {
+        early hit == shape.code(shape.Kind.crash) => self.wipe(shape.Fault.none)
+        early hit == shape.code(shape.Kind.tear) => self.tear(self.ftl.at, self.ftl.extra)
+        early hit == shape.code(shape.Kind.rot) => self.rot(self.ftl.at, self.ftl.extra.as<u8>())
+        shape.Fault.none
+    }
+    fn byte(self: &Self, at: usize) -> u8 {
+        early self.mark[at / self.form.sector] != 0 => self.draft[at]
+        self.base[at]
+    }
+    fn fill(self: &Self, at: usize, into: &var [u8]) {
+        for index in 0..into.len() {
+            into[index] = self.byte(at + index)
+        }
+    }
+    fn pour(self: &var Self, at: usize, from: &[u8]) {
+        for index in 0..from.len() {
+            const spot = at + index
+            self.draft[spot] = from[index]
+            self.mark[spot / self.form.sector] = 1
+        }
+    }
+    fn lift(self: &var Self, slot: usize) {
+        const start = slot * self.form.sector
+        const stop = start + self.form.sector
+        early self.mark[slot] == 0
+        (&var self.base[start..stop]).copy(&self.draft[start..stop])
+        self.mark[slot] = 0
+    }
+    pub fn read(self: &var Self, at: usize, into: &var [u8]) -> shape.Fault {
+        const fault = shape.check(self.form, at, into.len())
+        early fault != shape.Fault.none => fault
+        const hit = self.decay(shape.Kind.read)
+        early hit == shape.code(shape.Kind.read) => shape.Fault.reject
+        const blow = self.inject(hit)
+        early blow != shape.Fault.none => blow
+        self.fill(at, into)
+        shape.Fault.none
+    }
+    pub fn write(self: &var Self, at: usize, from: &[u8]) -> shape.Fault {
+        const fault = shape.check(self.form, at, from.len())
+        early fault != shape.Fault.none => fault
+        const hit = self.decay(shape.Kind.write)
+        early hit == shape.code(shape.Kind.crash) => self.wipe(shape.Fault.reject)
+        early hit == shape.code(shape.Kind.write) => shape.Fault.reject
+        const blow = self.ready(hit)
+        early blow != shape.Fault.none => blow
+        self.pour(at, from)
+        self.inject(hit)
+    }
+    pub fn sync(self: &var Self) -> shape.Fault {
+        const hit = self.decay(shape.Kind.sync)
+        early hit == shape.code(shape.Kind.crash) => self.wipe(shape.Fault.reject)
+        const skip = hit == shape.code(shape.Kind.sync)
+        early skip => shape.Fault.reject
+        const blow = self.ready(hit)
+        early blow != shape.Fault.none => blow
+        early hit == shape.code(shape.Kind.tear) => self.tear(self.ftl.at, self.ftl.extra)
+        for slot in 0..self.mark.len() {
+            self.lift(slot)
+        }
+        self.inject(hit)
+    }
+    pub fn crash(self: &var Self) {
+        for slot in 0..self.mark.len() {
+            self.mark[slot] = 0
+        }
+    }
+    pub fn tear(self: &var Self, at: usize, kept: usize) -> shape.Fault {
+        const fault = self.fit(at, kept)
+        early fault != shape.Fault.none => fault
+        const step = self.form.sector
+        const cells = self.form.page / step
+        const base = at / step
+        for index in 0..kept {
+            self.lift(base + index)
+        }
+        for index in kept..cells {
+            self.mark[base + index] = 0
+        }
+        shape.Fault.none
+    }
+    pub fn rot(self: &var Self, at: usize, mask: u8) -> shape.Fault {
+        early at >= self.form.span => shape.Fault.bound
+        self.base[at] = self.base[at] ^ mask
+        shape.Fault.none
+    }
+    pub fn arm(self: &var Self, lane: shape.Kind, delay: usize) {
+        self.ftl.wait = delay
+        self.ftl.kind = shape.code(lane)
+    }
+    pub fn load(self: &var Self, from: usize, span: usize) {
+        self.ftl.at = from
+        self.ftl.extra = span
+    }
+}
