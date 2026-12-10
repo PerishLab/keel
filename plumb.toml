@@ -1,72 +1,34 @@
 [layout]
 
 [[layout.seat]]
-path = "crates/*"
-anchor = ["Cargo.toml"]
-note = "Rust workspace members."
-
-[[layout.seat]]
-path = ".cargo"
-note = "Cargo registry configuration."
-
-[[layout.seat]]
-path = ".runseal"
-note = "Committed inert Runseal resources."
+path = "lemmas/*"
+anchor = ["simplex.toml"]
+note = "Reusable deep-module storage and domain-model Lemmas."
 
 [[layout.file]]
-name = ["Cargo.toml", "Cargo.lock"]
-note = "Rust workspace anchors."
+name = ["simplex.toml"]
+note = "Workspace manifest for simplex.workspace/v1."
 
 [[layout.file]]
-name = ["docker-compose.yml"]
-note = "Local PostgreSQL for manual debugging; no test depends on it."
+name = [".gitattributes"]
+note = "Git attribute policy."
 
 [[layout.file]]
-name = ["Containerfile"]
-note = "The keel-api image wharf builds; it bakes in no configuration."
+name = ["README.md"]
+note = "Package overview, Place contract, and usage guide for perish/keel."
 
 [identity]
 ns = "keel"
 
 [release]
 authority = "https://releases.keel.perish.uk"
-binaries = ["keel", "keel-api"]
-targets = [
-  "x86_64-unknown-linux-gnu",
-  "aarch64-apple-darwin",
-  "x86_64-pc-windows-msvc",
-]
-skill = false
 
-[release.binary.keel-api]
-targets = ["x86_64-unknown-linux-gnu"]
-install = false
-
-[release.oci]
-registry = "ghcr.io"
-image = "perishlab/keel"
-account = "PerishLab"
-binary = "keel-api"
-
-[release.cargo]
+[release.simplex]
 registry = "perish"
-packages = ["keel-macro", "keel", "keel-relay", "keel-blob", "keel-column", "keel-document", "keel-gate"]
+lemmas = ["keel"]
 
-[windtun]
-cases = ["health-lite", "again-lite"]
-image = "ghcr.io/perishlab/keel"
-
-[windtun.scenes]
-authority = "https://depot.seatrial.perish.uk"
-product = "seatrial"
-channel = "beta"
-
-[[ectropy.boundary]]
-allow = ["path", "comment"]
-note = "runseal operator adapters are guarded by deno fmt and deno check instead"
-paths = [".runseal/**"]
-
-[sidecar.project]
-name = "keel"
-namespace = "dev"
-root = "."
+[release.specs]
+issue = 216
+generation = "56d31e39f29ee6f92fd909593dc80d70e32e3932321db8fc11c34d5b4be2b743"
+source = "https://specs.keel.perish.uk"
+version = "v0.0.1"
