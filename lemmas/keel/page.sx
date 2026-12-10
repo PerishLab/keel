@@ -1,0 +1,185 @@
+import keel.{seal, shape}
+
+pub const header: usize = 56
+pub const tail: usize = 8
+pub const margin: usize = 64
+pub const magic: u64 = 0x4b45454c
+pub const version: u64 = 1
+const blank: u8 = 0
+
+enum Spot: usize {
+    magic = 0
+    version = 4
+    role = 6
+    page = 8
+    epoch = 16
+    lsn = 24
+    used = 32
+    span = 36
+    main = 40
+    twin = 48
+}
+
+enum Width: usize {
+    short = 2
+    word = 4
+    wide = 8
+}
+
+pub enum Role: u16 {
+    meta = 1
+    free = 2
+    branch = 3
+    leaf = 4
+    spill = 5
+    log = 6
+}
+
+Role : Copy {}
+
+pub enum Flaw {
+    none
+    size
+    magic
+    version
+    role
+    bound
+    corrupt
+    stray
+}
+
+Flaw : Copy {}
+
+pub struct Stamp {
+    pub role: Role
+    pub page: u64
+    pub epoch: u64
+    pub lsn: u64
+}
+
+Stamp : Copy {}
+
+pub struct Head {
+    pub role: Role
+    pub page: u64
+    pub epoch: u64
+    pub lsn: u64
+    pub used: usize
+    pub span: usize
+}
+
+Head : Copy {}
+
+pub fn limit(span: usize) -> usize {
+    early !shape.page(span) => 0
+    span - margin
+}
+
+pub fn code(kind: Role) -> u16 {
+    kind.raw()
+}
+
+pub fn role(code: u64) -> Option<Role> {
+    const list: [Role; 6] = [
+        Role.meta,
+        Role.free,
+        Role.branch,
+        Role.leaf,
+        Role.spill,
+        Role.log,
+    ]
+    early code == 0 || code > list.len().as<u64>() => Option.none
+    Option.some(list[code.as<usize>() - 1])
+}
+
+fn audit(raw: &[u8]) -> Flaw {
+    const edge = raw.len() - tail
+    const main = seal.read(raw, Spot.main.raw(), Width.wide.raw())
+    const twin = seal.read(raw, Spot.twin.raw(), Width.wide.raw())
+    const mark = seal.read(raw, edge, Width.wide.raw())
+    early mark != (main ^ twin) => Flaw.corrupt
+    const sum = seal.digest(&raw[..Spot.main.raw()], &raw[header..edge])
+    early sum.main != main || sum.twin != twin => Flaw.corrupt
+    Flaw.none
+}
+
+fn bounds(raw: &[u8]) -> Flaw {
+    const span = seal.read(raw, Spot.span.raw(), Width.word.raw()).as<usize>()
+    const used = seal.read(raw, Spot.used.raw(), Width.word.raw()).as<usize>()
+    early span != raw.len() => Flaw.size
+    early used > limit(raw.len()) => Flaw.bound
+    audit(raw)
+}
+
+fn kinds(raw: &[u8]) -> Flaw {
+    const level = seal.read(raw, Spot.version.raw(), Width.short.raw())
+    const tag = seal.read(raw, Spot.role.raw(), Width.short.raw())
+    early level != version => Flaw.version
+    early tag == 0 || tag > Role.log.raw().as<u64>() => Flaw.role
+    bounds(raw)
+}
+
+fn inspect(raw: &[u8]) -> Flaw {
+    early !shape.page(raw.len()) => Flaw.size
+    const sign = seal.read(raw, Spot.magic.raw(), Width.word.raw())
+    early sign != magic => Flaw.magic
+    kinds(raw)
+}
+
+fn parse(raw: &[u8]) -> Head {
+    const tag = seal.read(raw, Spot.role.raw(), Width.short.raw())
+    const kind = switch role(tag) {
+        Option.some(item) => item
+        Option.none => Role.meta
+    }
+    Head {
+        role: kind,
+        page: seal.read(raw, Spot.page.raw(), Width.wide.raw()),
+        epoch: seal.read(raw, Spot.epoch.raw(), Width.wide.raw()),
+        lsn: seal.read(raw, Spot.lsn.raw(), Width.wide.raw()),
+        used: seal.read(raw, Spot.used.raw(), Width.word.raw()).as<usize>(),
+        span: seal.read(raw, Spot.span.raw(), Width.word.raw()).as<usize>(),
+    }
+}
+
+pub fn pack(stamp: Stamp, body: &[u8], into: &var [u8]) -> Flaw {
+    const span = into.len()
+    early !shape.page(span) => Flaw.size
+    const cap = limit(span)
+    early body.len() > cap => Flaw.bound
+    const edge = span - tail
+    const end = header + body.len()
+    seal.write(into, Spot.magic.raw(), magic, Width.word.raw())
+    seal.write(into, Spot.version.raw(), version, Width.short.raw())
+    seal.write(into, Spot.role.raw(), stamp.role.raw().as<u64>(), Width.short.raw())
+    seal.write(into, Spot.page.raw(), stamp.page, Width.wide.raw())
+    seal.write(into, Spot.epoch.raw(), stamp.epoch, Width.wide.raw())
+    seal.write(into, Spot.lsn.raw(), stamp.lsn, Width.wide.raw())
+    seal.write(into, Spot.used.raw(), body.len().as<u64>(), Width.word.raw())
+    seal.write(into, Spot.span.raw(), span.as<u64>(), Width.word.raw())
+    (&var into[header..end]).copy(body)
+    for index in end..edge {
+        into[index] = blank
+    }
+    const sum = seal.digest(&into[..Spot.main.raw()], &into[header..edge])
+    seal.write(into, Spot.main.raw(), sum.main, Width.wide.raw())
+    seal.write(into, Spot.twin.raw(), sum.twin, Width.wide.raw())
+    seal.write(into, edge, sum.main ^ sum.twin, Width.wide.raw())
+    Flaw.none
+}
+
+pub fn unpack(raw: &[u8], expect: u64, out: &var Head) -> Flaw {
+    const flaw = inspect(raw)
+    early flaw != Flaw.none => flaw
+    const head = parse(raw)
+    early head.page != expect => Flaw.stray
+    *out = head
+    Flaw.none
+}
+
+pub fn copy(raw: &[u8], used: usize, into: &var [u8]) -> Flaw {
+    early !shape.page(raw.len()) => Flaw.size
+    early used > limit(raw.len()) || used > into.len() => Flaw.bound
+    (&var into[..used]).copy(&raw[header..header + used])
+    Flaw.none
+}

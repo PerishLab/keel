@@ -39,7 +39,7 @@ fn sector(size: usize) -> bool {
     size == grain || size == compact
 }
 
-fn page(size: usize) -> bool {
+pub fn page(size: usize) -> bool {
     size == compact || size == wide
 }
 
