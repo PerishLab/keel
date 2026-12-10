@@ -1,0 +1,234 @@
+import keel.{page, shape}
+
+const blank: u8 = 0
+const sweep: usize = 2
+pub const empty: u8 = 0
+pub const clean: u8 = 1
+pub const dirty: u8 = 2
+
+pub enum Status {
+    none
+    bound
+    full
+    miss
+    busy
+    idle
+    under
+    corrupt
+    stray
+    reject
+    fault
+}
+
+Status : Copy {}
+
+pub struct Mark {
+    pub epoch: u64
+    pub lsn: u64
+}
+
+Mark : Copy {}
+
+pub struct Tally {
+    pub hits: usize
+    pub misses: usize
+    pub reads: usize
+    pub writes: usize
+    pub swaps: usize
+}
+
+pub struct Table {
+    pub state: List<u8>
+    pub pin: List<usize>
+    pub warm: List<u8>
+    pub role: List<u16>
+    pub used: List<usize>
+    pub page: List<u64>
+}
+
+pub struct Line {
+    pub epoch: List<u64>
+    pub lsn: List<u64>
+}
+
+pub struct Deck {
+    pub table: Table
+    pub line: Line
+    pub hand: usize
+}
+
+pub fn lift(fault: shape.Fault) -> Status {
+    switch fault {
+        shape.Fault.none => Status.none
+        shape.Fault.reject => Status.reject
+        shape.Fault.align => Status.fault
+        shape.Fault.bound => Status.fault
+    }
+}
+
+pub fn fail(flaw: page.Flaw) -> Status {
+    switch flaw {
+        page.Flaw.none => Status.none
+        page.Flaw.stray => Status.stray
+        page.Flaw.size => Status.corrupt
+        page.Flaw.magic => Status.corrupt
+        page.Flaw.version => Status.corrupt
+        page.Flaw.role => Status.corrupt
+        page.Flaw.bound => Status.corrupt
+        page.Flaw.corrupt => Status.corrupt
+    }
+}
+
+pub fn zero(span: usize) -> page.Head {
+    page.Head {
+        role: page.Role.meta,
+        page: 0,
+        epoch: 0,
+        lsn: 0,
+        used: 0,
+        span,
+    }
+}
+
+pub fn kind(code: u16) -> page.Role {
+    switch page.role(code.as<u64>()) {
+        Option.some(item) => item
+        Option.none => page.Role.meta
+    }
+}
+
+pub fn deck(limit: usize) -> Deck {
+    Deck {
+        table: Table {
+            state: List.filled(limit, empty),
+            pin: List.filled(limit, 0),
+            warm: List.filled(limit, blank),
+            role: List.filled(limit, 0),
+            used: List.filled(limit, 0),
+            page: List.filled(limit, 0),
+        },
+        line: Line {
+            epoch: List.filled(limit, 0),
+            lsn: List.filled(limit, 0),
+        },
+        hand: 0,
+    }
+}
+
+Deck : Self {
+    pub fn limit(self: &Self) -> usize {
+        self.table.state.len()
+    }
+    pub fn view(self: &Self, index: usize, span: usize) -> page.Head {
+        page.Head {
+            role: kind(self.table.role[index]),
+            page: self.table.page[index],
+            epoch: self.line.epoch[index],
+            lsn: self.line.lsn[index],
+            used: self.table.used[index],
+            span,
+        }
+    }
+    pub fn stamp(self: &Self, index: usize) -> page.Stamp {
+        page.Stamp {
+            role: kind(self.table.role[index]),
+            page: self.table.page[index],
+            epoch: self.line.epoch[index],
+            lsn: self.line.lsn[index],
+        }
+    }
+    pub fn set(self: &var Self, index: usize, head: page.Head, state: u8) {
+        self.table.role[index] = page.code(head.role)
+        self.table.page[index] = head.page
+        self.line.epoch[index] = head.epoch
+        self.line.lsn[index] = head.lsn
+        self.table.used[index] = head.used
+        self.table.state[index] = state
+        self.table.pin[index] = 1
+        self.table.warm[index] = 1
+    }
+    pub fn at(self: &Self, key: u64) -> Option<usize> {
+        let found: Option<usize> = Option.none
+        for index in 0..self.limit() {
+            const live = self.table.state[index] != empty
+            early !live || self.table.page[index] != key => continue
+            found = Option.some(index)
+            break
+        }
+        found
+    }
+    pub fn spare(self: &Self) -> Option<usize> {
+        let found: Option<usize> = Option.none
+        for index in 0..self.limit() {
+            early self.table.state[index] != empty => continue
+            found = Option.some(index)
+            break
+        }
+        found
+    }
+    pub fn clock(self: &var Self) -> Option<usize> {
+        const size = self.limit()
+        const start = self.hand
+        let found: Option<usize> = Option.none
+        for step in 0..(size * sweep) {
+            const index = (start + step) % size
+            early self.table.pin[index] > 0 => continue
+            const hot = self.table.warm[index] != 0
+            self.table.warm[index] = 0
+            early hot => continue
+            found = Option.some(index)
+            self.hand = (index + 1) % size
+            break
+        }
+        found
+    }
+    pub fn next(self: &Self, floor: u64, strict: bool) -> usize {
+        let best = self.limit()
+        for index in 0..self.limit() {
+            early self.table.state[index] != dirty => continue
+            const key = self.table.page[index]
+            early strict && key <= floor => continue
+            const better = best == self.limit() || key < self.table.page[best]
+            early !better => continue
+            best = index
+        }
+        best
+    }
+    pub fn count(self: &Self) -> usize {
+        let total: usize = 0
+        for index in 0..self.limit() {
+            early self.table.state[index] == empty => continue
+            total += 1
+        }
+        total
+    }
+    pub fn hold(self: &var Self, index: usize) {
+        self.table.pin[index] = self.table.pin[index] + 1
+        self.table.warm[index] = 1
+    }
+    pub fn drop(self: &var Self, index: usize) -> Status {
+        early self.table.pin[index] == 0 => Status.under
+        self.table.pin[index] = self.table.pin[index] - 1
+        Status.none
+    }
+    pub fn save(self: &var Self, index: usize, used: usize) {
+        self.table.used[index] = used
+        self.table.state[index] = dirty
+        self.table.warm[index] = 1
+    }
+    pub fn mark(self: &var Self, index: usize, next: Mark) {
+        self.line.epoch[index] = next.epoch
+        self.line.lsn[index] = next.lsn
+        self.table.state[index] = dirty
+        self.table.warm[index] = 1
+    }
+    pub fn wash(self: &var Self, index: usize) {
+        self.table.state[index] = clean
+    }
+    pub fn clear(self: &var Self) {
+        for index in 0..self.limit() {
+            early self.table.state[index] != dirty => continue
+            self.table.state[index] = clean
+        }
+    }
+}

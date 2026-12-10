@@ -1,0 +1,251 @@
+import keel.{page, place, shape, slot}
+
+const blank: u8 = 0
+
+struct Pick {
+    index: usize
+    status: slot.Status
+}
+
+Pick : Copy {}
+
+pub struct Pool {
+    pub form: shape.Shape
+    deck: slot.Deck
+    arena: List<u8>
+    scratch: List<u8>
+    pub tally: slot.Tally
+}
+
+pub fn open(disk: &place.Place, limit: usize) -> Option<Pool> {
+    const spec = disk.form
+    early !shape.valid(spec) || limit == 0 => Option.none
+    Option.some(Pool {
+        form: spec,
+        deck: slot.deck(limit),
+        arena: List.filled(limit * spec.page, blank),
+        scratch: List.filled(spec.page, blank),
+        tally: slot.Tally { hits: 0, misses: 0, reads: 0, writes: 0, swaps: 0 },
+    })
+}
+
+fn note(flag: bool) -> usize {
+    early flag => 1
+    0
+}
+
+Pool : Self {
+    fn same(self: &Self, disk: &place.Place) -> bool {
+        const left = self.form
+        const right = disk.form
+        left.sector == right.sector && left.page == right.page && left.span == right.span
+    }
+    fn inside(self: &Self, key: u64) -> bool {
+        key < (self.form.span / self.form.page).as<u64>()
+    }
+    fn revert(self: &var Self, prior: usize, status: slot.Status) -> Pick {
+        self.deck.hand = prior
+        Pick { index: 0, status }
+    }
+    fn store(self: &var Self, disk: &var place.Place, index: usize) -> slot.Status {
+        const span = self.form.page
+        const used = self.deck.table.used[index]
+        const from = index * span
+        const stamp = self.deck.stamp(index)
+        const flaw = page.pack(stamp, &self.arena[from..from + used], &var self.scratch)
+        early flaw != page.Flaw.none => slot.fail(flaw)
+        const offset = self.deck.table.page[index].as<usize>() * span
+        const fault = disk.write(offset, &self.scratch)
+        early fault != shape.Fault.none => slot.lift(fault)
+        self.tally.writes += 1
+        slot.Status.none
+    }
+    fn evict(self: &var Self, disk: &var place.Place) -> Pick {
+        const prior = self.deck.hand
+        switch self.deck.clock() {
+            Option.none => Pick { index: 0, status: slot.Status.full }
+            Option.some(index) => {
+                early self.deck.table.state[index] != slot.dirty => Pick { index, status: slot.Status.none }
+                const code = self.store(disk, index)
+                early code != slot.Status.none => self.revert(prior, code)
+                self.deck.wash(index)
+                Pick { index, status: slot.Status.none }
+            }
+        }
+    }
+    fn pick(self: &var Self, disk: &var place.Place) -> Pick {
+        switch self.deck.spare() {
+            Option.some(index) => Pick { index, status: slot.Status.none }
+            Option.none => self.evict(disk)
+        }
+    }
+    pub fn fetch(self: &var Self, disk: &var place.Place, key: u64) -> slot.Status {
+        early !self.same(disk) || !self.inside(key) => slot.Status.bound
+        switch self.deck.at(key) {
+            Option.some(index) => {
+                self.deck.hold(index)
+                self.tally.hits += 1
+                slot.Status.none
+            }
+            Option.none => {
+                const chosen = self.pick(disk)
+                early chosen.status != slot.Status.none => chosen.status
+                const span = self.form.page
+                const offset = key.as<usize>() * span
+                const fault = disk.read(offset, &var self.scratch)
+                early fault != shape.Fault.none => slot.lift(fault)
+                self.tally.reads += 1
+                let head = slot.zero(span)
+                const flaw = page.unpack(&self.scratch, key, &var head)
+                early flaw != page.Flaw.none => slot.fail(flaw)
+                const spot = chosen.index
+                const base = spot * span
+                const stop = page.header + head.used
+                self.tally.swaps += note(self.deck.table.state[spot] != slot.empty)
+                (&var self.arena[base..base + head.used]).copy(&self.scratch[page.header..stop])
+                self.deck.set(spot, head, slot.clean)
+                self.tally.misses += 1
+                slot.Status.none
+            }
+        }
+    }
+    pub fn create(self: &var Self, disk: &var place.Place, stamp: page.Stamp) -> slot.Status {
+        early !self.same(disk) || !self.inside(stamp.page) => slot.Status.bound
+        const head = page.Head {
+            role: stamp.role,
+            page: stamp.page,
+            epoch: stamp.epoch,
+            lsn: stamp.lsn,
+            used: 0,
+            span: self.form.page,
+        }
+        switch self.deck.at(stamp.page) {
+            Option.some(index) => {
+                early self.deck.table.pin[index] > 0 => slot.Status.busy
+                self.deck.set(index, head, slot.dirty)
+                slot.Status.none
+            }
+            Option.none => {
+                const chosen = self.pick(disk)
+                early chosen.status != slot.Status.none => chosen.status
+                const spot = chosen.index
+                self.tally.swaps += note(self.deck.table.state[spot] != slot.empty)
+                self.deck.set(spot, head, slot.dirty)
+                slot.Status.none
+            }
+        }
+    }
+    pub fn pin(self: &var Self, key: u64) -> slot.Status {
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => {
+                self.deck.hold(index)
+                slot.Status.none
+            }
+        }
+    }
+    pub fn unpin(self: &var Self, key: u64) -> slot.Status {
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => self.deck.drop(index)
+        }
+    }
+    pub fn head(self: &Self, key: u64) -> Option<page.Head> {
+        switch self.deck.at(key) {
+            Option.none => Option.none
+            Option.some(index) => Option.some(self.deck.view(index, self.form.page))
+        }
+    }
+    pub fn read(self: &Self, key: u64, into: &var [u8]) -> slot.Status {
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => {
+                early self.deck.table.pin[index] == 0 => slot.Status.idle
+                const used = self.deck.table.used[index]
+                early into.len() < used => slot.Status.bound
+                const base = index * self.form.page
+                (&var into[..used]).copy(&self.arena[base..base + used])
+                slot.Status.none
+            }
+        }
+    }
+    pub fn write(self: &var Self, key: u64, data: &[u8]) -> slot.Status {
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => {
+                early self.deck.table.pin[index] == 0 => slot.Status.idle
+                early data.len() > page.limit(self.form.page) => slot.Status.bound
+                const base = index * self.form.page
+                (&var self.arena[base..base + data.len()]).copy(data)
+                self.deck.save(index, data.len())
+                slot.Status.none
+            }
+        }
+    }
+    pub fn mark(self: &var Self, key: u64, next: slot.Mark) -> slot.Status {
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => {
+                early self.deck.table.pin[index] == 0 => slot.Status.idle
+                self.deck.mark(index, next)
+                slot.Status.none
+            }
+        }
+    }
+    pub fn flush(self: &var Self, disk: &var place.Place, key: u64) -> slot.Status {
+        early !self.same(disk) => slot.Status.bound
+        switch self.deck.at(key) {
+            Option.none => slot.Status.miss
+            Option.some(index) => {
+                early self.deck.table.state[index] != slot.dirty => slot.Status.none
+                const code = self.store(disk, index)
+                early code != slot.Status.none => code
+                self.deck.wash(index)
+                slot.Status.none
+            }
+        }
+    }
+    pub fn sync(self: &var Self, disk: &var place.Place) -> slot.Status {
+        early !self.same(disk) => slot.Status.bound
+        let floor: u64 = 0
+        let strict = false
+        let failed = slot.Status.none
+        loop {
+            const index = self.deck.next(floor, strict)
+            early index == self.deck.limit() => break
+            failed = self.store(disk, index)
+            early failed != slot.Status.none => break
+            floor = self.deck.table.page[index]
+            strict = true
+        }
+        early failed != slot.Status.none => failed
+        const fault = disk.sync()
+        early fault != shape.Fault.none => slot.lift(fault)
+        self.deck.clear()
+        slot.Status.none
+    }
+    pub fn at(self: &Self, key: u64) -> Option<usize> {
+        self.deck.at(key)
+    }
+    pub fn has(self: &Self, key: u64) -> bool {
+        switch self.deck.at(key) {
+            Option.none => false
+            Option.some(index) => self.deck.table.state[index] != slot.empty
+        }
+    }
+    pub fn pins(self: &Self, key: u64) -> usize {
+        switch self.deck.at(key) {
+            Option.none => 0
+            Option.some(index) => self.deck.table.pin[index]
+        }
+    }
+    pub fn dirty(self: &Self, key: u64) -> bool {
+        switch self.deck.at(key) {
+            Option.none => false
+            Option.some(index) => self.deck.table.state[index] == slot.dirty
+        }
+    }
+    pub fn count(self: &Self) -> usize {
+        self.deck.count()
+    }
+}
