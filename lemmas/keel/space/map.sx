@@ -1,0 +1,207 @@
+import keel.seal
+
+const bits: u64 = 64
+const octet: usize = 8
+const magic: u64 = 0x3150414d4c45454b
+const full: u64 = 0xffffffffffffffff
+const blank: u8 = 0
+const unit: u64 = 1
+
+enum Spot: usize {
+    magic = 0
+    capacity = 8
+    reserved = 16
+    allocated = 24
+    main = 32
+    twin = 40
+    body = 48
+}
+
+pub enum Fault {
+    none
+    bound
+    reserved
+    free
+}
+
+Fault : Copy {}
+
+pub struct Count {
+    pub capacity: u64
+    pub reserved: u64
+    pub allocated: u64
+    pub free: u64
+}
+
+Count : Copy {}
+
+pub struct Map {
+    words: List<u64>
+    capacity: u64
+    reserved: u64
+}
+
+fn extent(capacity: u64) -> usize {
+    early capacity == 0 => 0
+    ((capacity - 1) / bits + 1).as<usize>()
+}
+
+fn low(count: u64) -> u64 {
+    early count >= bits => full
+    (unit << count) - 1
+}
+
+fn mask(page: u64) -> u64 {
+    unit << (page % bits)
+}
+
+fn half(word: u64, width: u64) -> u64 {
+    early (word & low(width)) == 0 => width
+    0
+}
+
+fn first(word: u64) -> u64 {
+    let rest = word
+    let offset: u64 = 0
+    let width = bits / 2
+    loop {
+        const shift = half(rest, width)
+        rest = rest >> shift
+        offset += shift
+        width = width / 2
+        early width == 0 => break
+    }
+    offset
+}
+
+fn count(word: u64) -> u64 {
+    let rest = word
+    let total: u64 = 0
+    loop {
+        early rest == 0 => break
+        rest = rest & (rest - 1)
+        total += 1
+    }
+    total
+}
+
+pub fn open(capacity: u64, reserved: u64) -> Option<Map> {
+    early reserved > capacity => Option.none
+    const size = extent(capacity) + 1
+    let words = List.filled(size, blank.as<u64>())
+    early words.len() != size => Option.none
+    const end = extent(reserved)
+    for index in 0..end {
+        words[index + 1] = low(reserved - index.as<u64>() * bits)
+    }
+    Option.some(Map { words, capacity, reserved })
+}
+
+pub fn expand(prior: &Map, capacity: u64) -> Option<Map> {
+    early capacity < prior.capacity => Option.none
+    const size = extent(capacity) + 1
+    let words = List.filled(size, blank.as<u64>())
+    early words.len() != size => Option.none
+    for index in 0..prior.words.len() {
+        words[index] = prior.words[index]
+    }
+    Option.some(Map { words, capacity, reserved: prior.reserved })
+}
+
+Map : Self {
+    pub fn tally(self: &Self) -> Count {
+        Count {
+            capacity: self.capacity,
+            reserved: self.reserved,
+            allocated: self.words[0],
+            free: self.capacity - self.reserved - self.words[0],
+        }
+    }
+    pub fn valid(self: &Self) -> bool {
+        early self.reserved > self.capacity => false
+        early self.words[0] > self.capacity - self.reserved => false
+        early self.words.len() != extent(self.capacity) + 1 => false
+        let total: u64 = 0
+        for index in 0..(self.words.len() - 1) {
+            const base = index.as<u64>() * bits
+            const word = self.words[index + 1]
+            early (word & low(self.capacity - base)) != word => false
+            total += count(word)
+            early base >= self.reserved => continue
+            const keep = low(self.reserved - base)
+            early (word & keep) != keep => false
+        }
+        total == self.reserved + self.words[0]
+    }
+    pub fn held(self: &Self, page: u64) -> Fault {
+        early page >= self.capacity => Fault.bound
+        early page < self.reserved => Fault.reserved
+        const word = self.words[(page / bits).as<usize>() + 1]
+        early (word & mask(page)) == 0 => Fault.free
+        Fault.none
+    }
+    pub fn release(self: &var Self, page: u64) -> Fault {
+        const fault = self.held(page)
+        early fault != Fault.none => fault
+        const index = (page / bits).as<usize>() + 1
+        self.words[index] = self.words[index] ^ mask(page)
+        self.words[0] = self.words[0] - 1
+        Fault.none
+    }
+    fn take(self: &var Self, page: u64) -> Option<u64> {
+        const index = (page / bits).as<usize>() + 1
+        self.words[index] = self.words[index] | mask(page)
+        self.words[0] = self.words[0] + 1
+        Option.some(page)
+    }
+    pub fn claim(self: &var Self) -> Option<u64> {
+        early self.words[0] == self.capacity - self.reserved => Option.none
+        for index in 0..(self.words.len() - 1) {
+            const base = index.as<u64>() * bits
+            const free = self.words[index + 1] ^ low(self.capacity - base)
+            early free != 0 => self.take(base + first(free))
+        }
+        Option.none
+    }
+    pub fn pack(self: &Self) -> List<u8> {
+        const head = Spot.body.raw()
+        const width = head + (self.words.len() - 1) * octet
+        let raw = List.filled(width, blank)
+        early raw.len() != width => raw
+        seal.write(&var raw, Spot.magic.raw(), magic, octet)
+        seal.write(&var raw, Spot.capacity.raw(), self.capacity, octet)
+        seal.write(&var raw, Spot.reserved.raw(), self.reserved, octet)
+        seal.write(&var raw, Spot.allocated.raw(), self.words[0], octet)
+        for index in 0..(self.words.len() - 1) {
+            seal.write(&var raw, head + index * octet, self.words[index + 1], octet)
+        }
+        const sum = seal.digest(&raw[..Spot.main.raw()], &raw[head..])
+        seal.write(&var raw, Spot.main.raw(), sum.main, octet)
+        seal.write(&var raw, Spot.twin.raw(), sum.twin, octet)
+        raw
+    }
+}
+
+pub fn unpack(raw: &[u8]) -> Option<Map> {
+    const head = Spot.body.raw()
+    early raw.len() < head => Option.none
+    early seal.read(raw, Spot.magic.raw(), octet) != magic => Option.none
+    const capacity = seal.read(raw, Spot.capacity.raw(), octet)
+    const span = raw.len() - head
+    early span % octet != 0 || span / octet != extent(capacity) => Option.none
+    const sum = seal.digest(&raw[..Spot.main.raw()], &raw[head..])
+    early sum.main != seal.read(raw, Spot.main.raw(), octet) => Option.none
+    early sum.twin != seal.read(raw, Spot.twin.raw(), octet) => Option.none
+    const reserved = seal.read(raw, Spot.reserved.raw(), octet)
+    const allocated = seal.read(raw, Spot.allocated.raw(), octet)
+    const size = extent(capacity) + 1
+    let words = List.filled(size, blank.as<u64>())
+    early words.len() != size => Option.none
+    words[0] = allocated
+    for index in 0..(words.len() - 1) {
+        words[index + 1] = seal.read(raw, head + index * octet, octet)
+    }
+    let state = Map { words, capacity, reserved }
+    early !state.valid() => Option.none
+    Option.some(state)
+}

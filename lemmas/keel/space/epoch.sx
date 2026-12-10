@@ -1,0 +1,278 @@
+import keel.space.{arena, map}
+
+const last: u64 = 0xffffffffffffffff
+const pair: usize = 2
+const idle: u8 = 0
+const live: u8 = 1
+const limit: usize = 0x0fffffffffffffff
+
+pub enum Status {
+    none
+    bound
+    busy
+    idle
+    stale
+    repeat
+    full
+}
+
+Status : Copy {}
+
+struct Draft {
+    epoch: u64
+    active: u8
+    fresh: arena.Arena
+    old: arena.Arena
+    added: usize
+    retired: usize
+}
+
+struct Queue {
+    rows: arena.Arena
+    head: usize
+    used: usize
+}
+
+struct Roster {
+    rows: arena.Arena
+    token: u64
+    used: usize
+}
+
+struct Root {
+    origin: u64
+    commit: u64
+    flush: u64
+    fence: u64
+    sealed: u8
+}
+
+pub struct Epoch {
+    pages: map.Map
+    draft: Draft
+    queue: Queue
+    roster: Roster
+    root: Root
+}
+
+pub fn open(pages: map.Map, epoch: u64, room: usize) -> Option<Epoch> {
+    early room > limit => Option.none
+    let fresh = arena.open(room)?
+    let old = arena.open(room)?
+    let rows = arena.open(room * pair)?
+    let guests = arena.open(room * pair)?
+    Option.some(Epoch {
+        pages,
+        draft: Draft { epoch, active: idle, fresh, old, added: 0, retired: 0 },
+        queue: Queue { rows, head: 0, used: 0 },
+        roster: Roster { rows: guests, token: 0, used: 0 },
+        root: Root { origin: epoch, commit: epoch, flush: epoch, fence: epoch, sealed: idle },
+    })
+}
+
+pub fn widen(prior: &Epoch, capacity: u64, room: usize) -> Option<Epoch> {
+    early room > limit => Option.none
+    let pages = map.expand(&prior.pages, capacity)?
+    let fresh = arena.grow(&prior.draft.fresh, room, prior.draft.added)?
+    let old = arena.grow(&prior.draft.old, room, prior.draft.retired)?
+    let rows = arena.grow(&prior.queue.rows, room * pair, prior.queue.used)?
+    let guests = arena.grow(&prior.roster.rows, room * pair, prior.roster.used)?
+    const root = Root {
+        origin: prior.root.origin,
+        commit: prior.root.commit,
+        flush: prior.root.flush,
+        fence: prior.root.fence,
+        sealed: prior.root.sealed,
+    }
+    Option.some(Epoch {
+        pages,
+        draft: Draft {
+            epoch: prior.draft.epoch,
+            active: prior.draft.active,
+            fresh,
+            old,
+            added: prior.draft.added,
+            retired: prior.draft.retired,
+        },
+        queue: Queue { rows, head: prior.queue.head, used: prior.queue.used },
+        roster: Roster { rows: guests, token: prior.roster.token, used: prior.roster.used },
+        root,
+    })
+}
+
+fn ready(epoch: u64, flush: u64, minimum: Option<u64>) -> bool {
+    early epoch > flush => false
+    switch minimum {
+        Option.none => true
+        Option.some(guest) => guest > epoch
+    }
+}
+
+Queue : Self {
+    fn has(self: &Self, page: u64) -> bool {
+        for index in 0..((self.used - self.head) / pair) {
+            const at = self.head + index * pair
+            early self.rows.at(at + 1) == page => true
+        }
+        false
+    }
+}
+
+Roster : Self {
+    fn minimum(self: &Self) -> Option<u64> {
+        early self.used == 0 => Option.none
+        let low = last
+        for index in 0..(self.used / pair) {
+            const epoch = self.rows.at(index * pair + 1)
+            early epoch >= low => continue
+            low = epoch
+        }
+        Option.some(low)
+    }
+}
+
+Epoch : Self {
+    pub fn tally(self: &Self) -> map.Count {
+        self.pages.tally()
+    }
+    pub fn valid(self: &Self) -> bool {
+        self.pages.valid()
+    }
+    pub fn pack(self: &Self) -> List<u8> {
+        self.pages.pack()
+    }
+    pub fn flush(self: &Self) -> u64 {
+        self.root.flush
+    }
+    pub fn pending(self: &Self) -> usize {
+        (self.queue.used - self.queue.head) / pair
+    }
+    pub fn pin(self: &var Self, epoch: u64) -> Option<u64> {
+        early epoch < self.root.origin || epoch > self.root.commit => Option.none
+        early self.root.sealed == live && epoch <= self.root.fence => Option.none
+        const at = self.roster.used
+        early self.roster.token == last || at == self.roster.rows.limit() => Option.none
+        const token = self.roster.token + 1
+        self.roster.rows.set(at, token)
+        self.roster.rows.set(at + 1, epoch)
+        self.roster.used += pair
+        self.roster.token = token
+        Option.some(token)
+    }
+    pub fn close(self: &var Self, token: u64) -> Status {
+        const used = self.roster.used
+        let found = used
+        for index in 0..(used / pair) {
+            const at = index * pair
+            early self.roster.rows.at(at) != token => continue
+            found = at
+            break
+        }
+        early found == used => Status.stale
+        const tail = used - pair
+        self.roster.rows.set(found, self.roster.rows.at(tail))
+        self.roster.rows.set(found + 1, self.roster.rows.at(tail + 1))
+        self.roster.used = tail
+        Status.none
+    }
+    pub fn minimum(self: &Self) -> Option<u64> {
+        self.roster.minimum()
+    }
+    pub fn begin(self: &var Self, epoch: u64) -> Status {
+        early self.draft.active == live => Status.busy
+        early epoch <= self.root.commit => Status.stale
+        self.draft.epoch = epoch
+        self.draft.active = live
+        Status.none
+    }
+    pub fn claim(self: &var Self) -> Option<u64> {
+        early self.draft.active == idle => Option.none
+        const at = self.draft.added
+        early at == self.draft.fresh.limit() => Option.none
+        switch self.pages.claim() {
+            Option.none => Option.none
+            Option.some(page) => {
+                self.draft.fresh.set(at, page)
+                self.draft.added += 1
+                Option.some(page)
+            }
+        }
+    }
+    pub fn retire(self: &var Self, page: u64) -> Status {
+        early self.draft.active == idle => Status.idle
+        early self.pages.held(page) != map.Fault.none => Status.bound
+        early self.draft.fresh.has(self.draft.added, page) => Status.bound
+        const at = self.draft.retired
+        early self.draft.old.has(at, page) || self.queue.has(page) => Status.repeat
+        early at == self.draft.old.limit() => Status.full
+        self.draft.old.set(at, page)
+        self.draft.retired += 1
+        Status.none
+    }
+    fn clear(self: &var Self) {
+        self.draft.added = 0
+        self.draft.retired = 0
+        self.draft.active = idle
+    }
+    pub fn abort(self: &var Self) -> Status {
+        early self.draft.active == idle => Status.idle
+        for index in 0..self.draft.added {
+            const fault = self.pages.release(self.draft.fresh.at(index))
+            early fault != map.Fault.none => Status.bound
+        }
+        self.clear()
+        Status.none
+    }
+    fn compact(self: &var Self) {
+        const head = self.queue.head
+        const used = self.queue.used
+        self.queue.rows.trim(head, used)
+        self.queue.used = used - head
+        self.queue.head = 0
+    }
+    fn room(self: &var Self, count: usize) -> bool {
+        const extra = count * pair
+        const limit = self.queue.rows.limit()
+        early extra <= limit - self.queue.used => true
+        self.compact()
+        extra <= limit - self.queue.used
+    }
+    pub fn commit(self: &var Self) -> Status {
+        early self.draft.active == idle => Status.idle
+        const epoch = self.draft.epoch
+        early !self.room(self.draft.retired) => Status.full
+        for index in 0..self.draft.retired {
+            const at = self.queue.used
+            self.queue.rows.set(at, epoch)
+            self.queue.rows.set(at + 1, self.draft.old.at(index))
+            self.queue.used += pair
+        }
+        self.root.commit = epoch
+        self.clear()
+        Status.none
+    }
+    pub fn sync(self: &var Self, epoch: u64) -> Status {
+        early epoch < self.root.flush || epoch > self.root.commit => Status.stale
+        self.root.flush = epoch
+        Status.none
+    }
+    pub fn reclaim(self: &var Self) -> usize {
+        const minimum = self.roster.minimum()
+        let count: usize = 0
+        loop {
+            const at = self.queue.head
+            early at == self.queue.used => break
+            const epoch = self.queue.rows.at(at)
+            early !ready(epoch, self.root.flush, minimum) => break
+            const fault = self.pages.release(self.queue.rows.at(at + 1))
+            early fault != map.Fault.none => break
+            self.queue.head += pair
+            self.root.fence = epoch
+            self.root.sealed = live
+            count += 1
+        }
+        early self.queue.head < self.queue.used - self.queue.head => count
+        self.compact()
+        count
+    }
+}
