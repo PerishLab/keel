@@ -1,0 +1,137 @@
+import keel.root.engine.kernel
+import keel.root.gate.{actor, audit, birth, control, face, scope, trade}
+import keel.seal
+import keel.space.model.{field, query, schema, store}
+import keel.tree.order
+
+pub struct Estate {
+    engine: kernel.Engine
+    model: schema.Schema
+    digest: seal.Sum
+}
+
+pub struct Face {
+    operator: actor.Operator
+}
+
+pub struct Core {
+    operator: actor.Operator
+}
+
+pub fn open(model: schema.Schema, engine: kernel.Engine) -> Estate {
+    const digest = model.digest()
+    Estate { engine, model, digest }
+}
+
+pub fn project(operator: actor.Operator) -> Face {
+    Face { operator }
+}
+
+pub fn core(operator: actor.Operator) -> Core {
+    Core { operator }
+}
+
+fn permit(route: face.Route, operator: &actor.Operator) -> bool {
+    operator.allows(route.source, actor.Action.read) && operator.allows(route.target, actor.Action.read)
+}
+
+Estate : Self {
+    pub fn bootstrap(self: &var Self, request: &birth.Bootstrap) -> birth.State {
+        birth.boot(request, &self.model, &var self.engine)
+    }
+    pub fn recover(self: Self, model: schema.Schema, report: &var kernel.Boot) -> Option<Estate> {
+        const engine = self.engine.reboot(report)?
+        Option.some(open(model, engine))
+    }
+    fn admit(self: &var Self, claim: actor.Claim, core: bool) -> u8 {
+        const current = birth.read(self.digest, &var self.engine)
+        const status = current.status
+        switch current.record {
+            Option.none => status
+            Option.some(item) => {
+                early order.rank(&claim.estate, &item.estate) != 0 => scope.Status.denied.raw()
+                early core && (!claim.core || order.rank(&claim.actor, &item.root) != 0) => scope.Status.denied.raw()
+                field.Status.none.raw()
+            }
+        }
+    }
+}
+
+Face : Self {
+    pub fn write(self: &Self, change: &control.Change, estate: &var Estate) -> store.Receipt {
+        const claim = self.operator.claims()
+        const status = estate.admit(claim, false)
+        early status != field.Status.none.raw() => store.reject(status)
+        early !self.operator.allows(change.resource(), change.action()) => store.reject(scope.Status.denied.raw())
+        const task = trade.Task { realm: claim.scope, actor: claim.actor }
+        task.apply(change, &estate.model, &var estate.engine)
+    }
+    pub fn get(self: &Self, point: &face.Point, estate: &var Estate) -> face.Fetch {
+        const claim = self.operator.claims()
+        const status = estate.admit(claim, false)
+        early status != field.Status.none.raw() => face.miss(status)
+        switch point.route(&estate.model) {
+            Option.none => face.miss(field.Status.shape.raw())
+            Option.some(route) => {
+                early !permit(route, &self.operator) => face.miss(scope.Status.denied.raw())
+                point.run(&claim.scope, &estate.model, &var estate.engine)
+            }
+        }
+    }
+    pub fn scan(self: &Self, scan: &face.Scan, estate: &var Estate) -> query.Page {
+        const claim = self.operator.claims()
+        const status = estate.admit(claim, false)
+        early status != field.Status.none.raw() => query.empty(status)
+        switch scan.route(&estate.model) {
+            Option.none => query.empty(field.Status.shape.raw())
+            Option.some(route) => {
+                early !permit(route, &self.operator) => query.empty(scope.Status.denied.raw())
+                scan.run(&claim.scope, &estate.model, &var estate.engine)
+            }
+        }
+    }
+    pub fn count(self: &Self, scan: &face.Scan, estate: &var Estate) -> face.Count {
+        const claim = self.operator.claims()
+        const status = estate.admit(claim, false)
+        early status != field.Status.none.raw() => face.Count { status, count: 0 }
+        switch scan.route(&estate.model) {
+            Option.none => face.Count { status: field.Status.shape.raw(), count: 0 }
+            Option.some(route) => {
+                early !permit(route, &self.operator) => face.Count { status: scope.Status.denied.raw(), count: 0 }
+                scan.count(&claim.scope, &estate.model, &var estate.engine)
+            }
+        }
+    }
+}
+
+Core : Self {
+    pub fn write(self: &Self, realm: &[u8; 32], change: &control.Change, estate: &var Estate) -> store.Receipt {
+        const claim = self.operator.claims()
+        const status = estate.admit(claim, true)
+        early status != field.Status.none.raw() => store.reject(status)
+        early !actor.named(realm) => store.reject(scope.Status.denied.raw())
+        const task = trade.Task { realm: *realm, actor: claim.actor }
+        task.apply(change, &estate.model, &var estate.engine)
+    }
+    pub fn get(self: &Self, realm: &[u8; 32], point: &face.Point, estate: &var Estate) -> face.Fetch {
+        const status = estate.admit(self.operator.claims(), true)
+        early status != field.Status.none.raw() => face.miss(status)
+        early !actor.named(realm) => face.miss(scope.Status.denied.raw())
+        point.run(realm, &estate.model, &var estate.engine)
+    }
+    pub fn scan(self: &Self, realm: &[u8; 32], scan: &face.Scan, estate: &var Estate) -> query.Page {
+        const status = estate.admit(self.operator.claims(), true)
+        early status != field.Status.none.raw() => query.empty(status)
+        early !actor.named(realm) => query.empty(scope.Status.denied.raw())
+        scan.run(realm, &estate.model, &var estate.engine)
+    }
+    pub fn history(self: &Self, after: u64, count: usize, estate: &var Estate) -> audit.Trail {
+        const status = estate.admit(self.operator.claims(), true)
+        early status != field.Status.none.raw() => audit.empty(status)
+        (audit.Window { after, limit: count }).history(&var estate.engine)
+    }
+    pub fn event(self: &Self, lsn: u64, estate: &var Estate) -> Option<audit.Event> {
+        early estate.admit(self.operator.claims(), true) != field.Status.none.raw() => Option.none
+        audit.read(lsn, &var estate.engine)
+    }
+}

@@ -1,0 +1,121 @@
+import keel.root.command.entry
+import keel.root.engine.kernel
+import keel.root.gate.{actor, control, scope}
+import keel.root.journal.writer
+import keel.root.view.{cursor, prefix, snapshot}
+import keel.space.epoch
+import keel.space.model.{field, key}
+import keel.tree.order
+
+const word: usize = 8
+const blank: u8 = 0
+const width: usize = 3
+const table: usize = 1
+const code: usize = 2
+const limit: usize = 256
+
+pub struct Event {
+    pub lsn: u64
+    pub table: u16
+    pub verb: u8
+    pub head: control.Head
+}
+
+Event : Copy {}
+
+pub struct Trail {
+    pub status: u8
+    pub count: usize
+    pub more: bool
+    slots: List<u64>
+}
+
+pub struct Window {
+    pub after: u64
+    pub limit: usize
+}
+
+Window : Copy {}
+
+pub fn empty(status: u8) -> Trail {
+    Trail { status, count: 0, more: false, slots: List.filled(1, 0) }
+}
+
+pub fn frame(event: Event, batch: entry.Batch) -> Option<entry.Batch> {
+    const target = scope.slot(scope.Space.audit, event.lsn)
+    const body = control.pack(event.head)
+    let raw = List.filled(width + body.len(), blank)
+    raw[0] = event.verb
+    key.write(&var raw, table, event.table.as<u64>(), code)
+    key.paste(&var raw, width, &body)
+    const test = batch.absent(&target)?
+    test.push(entry.Kind.put.raw(), &target, &raw)
+}
+
+fn decode(lsn: u64, raw: &[u8]) -> Option<Event> {
+    early raw.len() < width => Option.none
+    const verb = raw[0]
+    early verb != actor.Action.create.raw() && verb != actor.Action.update.raw() && verb != actor.Action.erase.raw() => Option.none
+    const table = key.read(raw, table, code).as<u16>()
+    const head = control.unpack(&raw[width..])?
+    early table == 0 || head.live == (verb == actor.Action.erase.raw()) => Option.none
+    Option.some(Event { lsn, table, verb, head })
+}
+
+pub fn read(lsn: u64, engine: &var kernel.Engine) -> Option<Event> {
+    let held = engine.snapshot()?
+    const target = scope.slot(scope.Space.audit, lsn)
+    const got = engine.read(&held, &target)
+    early engine.release(&var held) != epoch.Status.none => Option.none
+    early got.tone != order.Tone.pass.raw() => Option.none
+    decode(lsn, got.slice())
+}
+
+Window : Self {
+    fn walk(self: Self, scan: &var cursor.Cursor, store: &var writer.Store) -> Trail {
+        const target = scope.slot(scope.Space.audit, self.after)
+        const cap = order.pick(self.limit == 0 || self.limit > limit, limit.as<u64>(), self.limit.as<u64>()).as<usize>()
+        let out = Trail { status: field.Status.none.raw(), count: 0, more: false, slots: List.filled(cap, 0) }
+        let tone = scan.after(&target, &var store.ring, &var store.disk)
+        for spot in 0..cap {
+            early tone != order.Tone.pass.raw() => break
+            const raw = scan.key()
+            early raw.len() != scope.start + word => empty(field.Status.corrupt.raw())
+            const lsn = key.read(raw, scope.start, word)
+            out.slots[spot] = lsn
+            out.count += 1
+            tone = scan.next(&var store.ring, &var store.disk)
+        }
+        early tone != order.Tone.pass.raw() && tone != order.Tone.miss.raw() => empty(field.Status.fault.raw())
+        out.more = tone == order.Tone.pass.raw()
+        out
+    }
+    fn scan(self: Self, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Trail {
+        const head = [scope.Space.audit.raw(); 1]
+        switch cursor.open(held, prefix.from(&head)) {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(opened) => {
+                let live = opened
+                self.walk(&var live, &var engine.store)
+            }
+        }
+    }
+    pub fn history(self: Self, engine: &var kernel.Engine) -> Trail {
+        switch engine.snapshot() {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(opened) => {
+                let held = opened
+                const out = self.scan(&held, engine)
+                early engine.release(&var held) != epoch.Status.none => empty(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+}
+
+Trail : Self {
+    pub fn at(self: &Self, spot: usize) -> Option<u64> {
+        early spot >= self.count => Option.none
+        Option.some(self.slots[spot])
+    }
+}

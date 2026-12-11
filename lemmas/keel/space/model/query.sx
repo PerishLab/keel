@@ -52,11 +52,11 @@ pub fn lookup(table: u16, code: u16) -> Lookup {
     Lookup { tag: key.Tag { table, code }, indirect: false }
 }
 
-fn missed(status: u8) -> Fetch {
+pub fn missed(status: u8) -> Fetch {
     Fetch { status, found: false, record: record.open() }
 }
 
-fn empty(status: u8) -> Page {
+pub fn empty(status: u8) -> Page {
     Page { status, count: 0, more: false, offsets: List.filled(Limit.floor.raw() * Limit.pair.raw(), zero), rows: List.filled(Limit.bytes.raw(), blank), anchor: field.empty() }
 }
 
@@ -78,7 +78,7 @@ fn head(unique: bool, tag: key.Tag) -> List<u8> {
     tag.head(space)
 }
 
-fn unpack(table: u16, got: &snapshot.Value, model: &schema.Schema) -> Fetch {
+pub fn unpack(table: u16, got: &snapshot.Value, model: &schema.Schema) -> Fetch {
     early got.tone == order.Tone.miss.raw() => missed(field.Status.none.raw())
     early got.tone != order.Tone.pass.raw() => missed(field.Status.fault.raw())
     switch record.unpack(model, table, got.slice()) {
@@ -132,7 +132,7 @@ Lookup : Self {
             }
         }
     }
-    fn encoded(self: Self, model: &schema.Schema, columns: &tuple.Tuple) -> Option<List<u8>> {
+    pub fn encoded(self: Self, model: &schema.Schema, columns: &tuple.Tuple) -> Option<List<u8>> {
         const item = model.find(self.tag)?
         early !item.unique || columns.size() != item.count => Option.none
         index.prefix(item, model, columns)
@@ -275,7 +275,7 @@ Query : Self {
         }
         page
     }
-    fn collect(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Page {
+    pub fn collect(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Page {
         switch cursor.open(snap, self.span.clone()) {
             Option.none => empty(field.Status.fault.raw())
             Option.some(opened) => {

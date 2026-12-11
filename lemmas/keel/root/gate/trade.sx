@@ -1,0 +1,137 @@
+import keel.root.command.stamp
+import keel.root.engine.kernel
+import keel.root.gate.{actor, audit, control, scope}
+import keel.root.view.{prefix, snapshot}
+import keel.space.epoch
+import keel.space.model.{field, index, key, schema, store}
+import keel.tree.order
+
+pub struct Task {
+    pub realm: [u8; 32]
+    pub actor: [u8; 32]
+}
+
+Task : Copy {}
+
+struct Draft {
+    table: u16
+    action: actor.Action
+    expected: u64
+    target: List<u8>
+    plan: store.Draft
+}
+
+struct Mark {
+    realm: [u8; 32]
+    mark: stamp.Stamp
+    lsn: u64
+}
+
+Mark : Copy {}
+
+struct Pin {
+    next: Mark
+    held: snapshot.Snapshot
+}
+
+pub fn header(table: u16, primary: &[u8]) -> List<u8> {
+    const base = key.row(table, primary)
+    const lead = [scope.Space.control.raw(); 1]
+    prefix.join(&lead, &base)
+}
+
+fn plan(primary: &[u8], change: &control.Change, model: &schema.Schema) -> Option<store.Draft> {
+    const table = change.resource()
+    early change.action() == actor.Action.erase => store.cut(table, model, change.target())
+    const row = change.row()
+    const target = row.key(model, table)?
+    early order.rank(&target, primary) != 0 => Option.none
+    store.make(table, change.action() == actor.Action.create, row, model)
+}
+
+fn prepare(change: &control.Change, model: &schema.Schema) -> Option<Draft> {
+    const primary = change.primary(model)?
+    const draft = plan(&primary, change, model)?
+    Option.some(Draft { table: change.resource(), action: change.action(), expected: change.expected(), target: header(change.resource(), &primary), plan: draft })
+}
+
+fn guard(prior: &snapshot.Value, target: &[u8], plan: index.Plan) -> index.Plan {
+    early prior.tone == order.Tone.miss.raw() => plan.miss(target)
+    plan.equal(target, prior.slice())
+}
+
+fn finish(event: audit.Event, plan: index.Plan, lead: &[u8]) -> Option<index.Plan> {
+    const batch = scope.frame(&plan.batch, lead)?
+    const batch = audit.frame(event, batch)?
+    Option.some(index.Plan { status: plan.status, batch })
+}
+
+Draft : Self {
+    fn shift(self: &Self, prior: control.Head, next: Mark) -> Option<control.Head> {
+        early order.rank(&prior.scope, &next.realm) != 0 => Option.none
+        prior.step(self.action, next.mark, self.expected)
+    }
+    fn stage(self: &Self, next: Mark, prior: &snapshot.Value) -> Option<control.Head> {
+        early self.action == actor.Action.create && prior.tone == order.Tone.miss.raw() => Option.some(control.birth(next.realm, next.mark, next.lsn, &self.target))
+        early self.action == actor.Action.create || prior.tone != order.Tone.pass.raw() => Option.none
+        self.shift(control.unpack(prior.slice())?, next)
+    }
+    fn commit(self: &Self, body: index.Plan, prior: &snapshot.Value, event: audit.Event) -> index.Plan {
+        early !body.good() => body
+        const raw = control.pack(event.head)
+        const updated = guard(prior, &self.target, body).put(&self.target, &raw)
+        early !updated.good() => updated
+        const lead = scope.head(&event.head.scope)
+        switch finish(event, updated, &lead) {
+            Option.none => index.fail(field.Status.bound.raw())
+            Option.some(out) => out
+        }
+    }
+    fn run(self: &Self, next: Mark, model: &schema.Schema, engine: &var kernel.Engine) -> index.Plan {
+        switch scope.pin(&next.realm, engine) {
+            Option.none => index.fail(field.Status.fault.raw())
+            Option.some(held) => self.project(Pin { next, held }, model, engine)
+        }
+    }
+    fn project(self: &Self, pin: Pin, model: &schema.Schema, engine: &var kernel.Engine) -> index.Plan {
+        const next = pin.next
+        let held = pin.held
+        const prior = engine.read(&held, &self.target)
+        const out = switch self.stage(next, &prior) {
+            Option.none => index.fail(self.reject(prior.tone))
+            Option.some(item) => {
+                const event = audit.Event { lsn: next.lsn, table: self.table, verb: self.action.raw(), head: item }
+                self.commit(self.plan.finish(model, &held, engine), &prior, event)
+            }
+        }
+        early engine.release(&var held) != epoch.Status.none => index.fail(field.Status.fault.raw())
+        out
+    }
+    fn reject(self: &Self, tone: u64) -> u8 {
+        early tone != order.Tone.pass.raw() && tone != order.Tone.miss.raw() => field.Status.fault.raw()
+        early self.action != actor.Action.create && tone == order.Tone.miss.raw() => field.Status.miss.raw()
+        early self.action == actor.Action.create && tone == order.Tone.pass.raw() => field.Status.taken.raw()
+        field.Status.conflict.raw()
+    }
+}
+
+Task : Self {
+    pub fn apply(self: Self, change: &control.Change, model: &schema.Schema, engine: &var kernel.Engine) -> store.Receipt {
+        const checked = change.check(model)
+        early checked != field.Status.none.raw() => store.reject(checked)
+        switch prepare(change, model) {
+            Option.none => store.reject(field.Status.shape.raw())
+            Option.some(draft) => self.write(&draft, model, engine)
+        }
+    }
+    fn write(self: Self, draft: &Draft, model: &schema.Schema, engine: &var kernel.Engine) -> store.Receipt {
+        switch scope.mark(self.actor, engine) {
+            Option.none => store.reject(field.Status.bound.raw())
+            Option.some(mark) => {
+                const next = Mark { realm: self.realm, mark, lsn: engine.water().lsn + 1 }
+                const plan = draft.run(next, model, engine)
+                store.call(draft.table, mark).commit(plan, engine)
+            }
+        }
+    }
+}

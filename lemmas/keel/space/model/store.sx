@@ -21,7 +21,7 @@ pub struct Receipt {
 
 Receipt : Copy {}
 
-struct Draft {
+pub struct Draft {
     table: u16
     primary: List<u8>
     body: List<u8>
@@ -58,7 +58,7 @@ pub fn call(table: u16, mark: stamp.Stamp) -> Call {
     Call { table, mark }
 }
 
-fn reject(status: u8) -> Receipt {
+pub fn reject(status: u8) -> Receipt {
     Receipt { status, lsn: 0, count: 0 }
 }
 
@@ -109,12 +109,17 @@ fn seed(fresh: bool, row: &record.Record) -> Option<record.Record> {
     clone(row)
 }
 
-fn make(table: u16, fresh: bool, row: &record.Record, model: &schema.Schema) -> Option<Draft> {
+pub fn make(table: u16, fresh: bool, row: &record.Record, model: &schema.Schema) -> Option<Draft> {
     const primary = row.key(model, table)?
     const body = row.pack(model, table)?
     const item = clone(row)?
     const prior = seed(fresh, row)?
     Option.some(Draft { table, primary, body, old: field.empty(), item, prior })
+}
+
+pub fn cut(table: u16, model: &schema.Schema, primary: &tuple.Tuple) -> Option<Draft> {
+    const bytes = record.encode(model, table, primary)?
+    Option.some(Draft { table, primary: bytes, body: field.empty(), old: field.empty(), item: record.open(), prior: record.open() })
 }
 
 fn probe(unique: bool, raw: &[u8], snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
@@ -211,7 +216,7 @@ Draft : Self {
         early got.tone != order.Tone.miss.raw() => index.fail(field.Status.fault.raw())
         self.fold(model, snap, engine)
     }
-    fn finish(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+    pub fn finish(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
         early self.prior.size() == 0 && self.item.size() > 0 => self.create(model, snap, engine)
         const target = key.row(self.table, &self.primary)
         const got = engine.read(snap, &target)
@@ -266,7 +271,7 @@ Draft : Self {
 }
 
 Call : Self {
-    fn commit(self: Self, plan: index.Plan, engine: &var kernel.Engine) -> Receipt {
+    pub fn commit(self: Self, plan: index.Plan, engine: &var kernel.Engine) -> Receipt {
         early !plan.good() => reject(plan.status)
         const report = engine.write(self.mark, &plan.batch)
         early report.pass() && report.summary.applied == 1 => Receipt { status: field.Status.none.raw(), lsn: report.summary.tail, count: plan.batch.size() }
@@ -299,12 +304,9 @@ Call : Self {
     }
     pub fn delete(self: Self, model: &schema.Schema, primary: &tuple.Tuple, engine: &var kernel.Engine) -> Receipt {
         early !model.has(self.table) => reject(field.Status.shape.raw())
-        switch record.encode(model, self.table, primary) {
+        switch cut(self.table, model, primary) {
             Option.none => reject(field.Status.kind.raw())
-            Option.some(bytes) => {
-                const draft = Draft { table: self.table, primary: bytes, body: field.empty(), old: field.empty(), item: record.open(), prior: record.open() }
-                self.commit(draft.stage(model, engine), engine)
-            }
+            Option.some(draft) => self.commit(draft.stage(model, engine), engine)
         }
     }
 }

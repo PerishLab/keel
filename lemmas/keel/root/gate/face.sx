@@ -1,0 +1,284 @@
+import keel.root.engine.kernel
+import keel.root.gate.{control, scope, trade}
+import keel.root.view.snapshot
+import keel.space.epoch
+import keel.space.model.{field, key, link, query, record, schema, tuple}
+import keel.tree.order
+
+enum Kind: u8 {
+    primary = 1
+    unique = 2
+    forward = 3
+}
+
+Kind : Copy {}
+
+pub struct Point {
+    tag: key.Tag
+    body: tuple.Tuple
+    kind: Kind
+}
+
+pub struct Fetch {
+    pub status: u8
+    pub found: bool
+    pub record: record.Record
+    pub head: Option<control.Head>
+}
+
+pub struct Route {
+    pub source: u16
+    pub target: u16
+}
+
+Route : Copy {}
+
+struct Limit {
+    value: tuple.Tuple
+    closed: bool
+    enabled: bool
+}
+
+pub struct Scan {
+    tag: key.Tag
+    link: tuple.Tuple
+    low: Limit
+    high: Limit
+    mark: List<u8>
+    mode: Mode
+}
+
+struct Mode {
+    count: usize
+    reverse: bool
+    size: usize
+}
+
+Mode : Copy {}
+
+struct Window {
+    plan: query.Query
+    realm: [u8; 32]
+}
+
+pub struct Count {
+    pub status: u8
+    pub count: u64
+}
+
+Count : Copy {}
+
+pub fn miss(status: u8) -> Fetch {
+    Fetch { status, found: false, record: record.open(), head: Option.none }
+}
+
+pub fn point(table: u16, primary: tuple.Tuple) -> Point {
+    Point { tag: key.Tag { table, code: 0 }, body: primary, kind: Kind.primary }
+}
+
+pub fn unique(tag: key.Tag, value: tuple.Tuple) -> Point {
+    Point { tag, body: value, kind: Kind.unique }
+}
+
+pub fn forward(code: u16, primary: tuple.Tuple) -> Point {
+    Point { tag: key.Tag { table: 0, code }, body: primary, kind: Kind.forward }
+}
+
+fn open() -> Limit {
+    Limit { value: tuple.open(), closed: false, enabled: false }
+}
+
+pub fn range(tag: key.Tag) -> Scan {
+    Scan { tag, link: tuple.open(), low: open(), high: open(), mark: field.empty(), mode: Mode { count: 0, reverse: false, size: 0 } }
+}
+
+pub fn reverse(code: u16, target: tuple.Tuple) -> Scan {
+    Scan { link: target, ..range(key.Tag { table: 0, code }) }
+}
+
+fn edge(code: u16, model: &schema.Schema) -> Option<Route> {
+    const item = model.route(code)?
+    Option.some(Route { source: item.source, target: item.target })
+}
+
+fn read(table: u16, primary: &[u8], held: &snapshot.Snapshot, engine: &var kernel.Engine) -> snapshot.Value {
+    const target = key.row(table, primary)
+    engine.read(held, &target)
+}
+
+struct Sheet {
+    table: u16
+    data: snapshot.Value
+}
+
+Sheet : Self {
+    fn open(self: &Self, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Fetch {
+        const out = query.unpack(self.table, &self.data, model)
+        early !out.found => miss(out.status)
+        switch out.record.key(model, self.table) {
+            Option.none => miss(field.Status.corrupt.raw())
+            Option.some(primary) => {
+                const target = trade.header(self.table, &primary)
+                const got = engine.read(held, &target)
+                early got.tone != order.Tone.pass.raw() => miss(field.Status.corrupt.raw())
+                checked(got.slice(), out.record, &held.head()[scope.start..])
+            }
+        }
+    }
+}
+
+fn checked(value: &[u8], row: record.Record, realm: &[u8]) -> Fetch {
+    switch control.unpack(value) {
+        Option.none => miss(field.Status.corrupt.raw())
+        Option.some(item) => {
+            early !item.live || order.rank(&item.scope, realm) != 0 => miss(field.Status.corrupt.raw())
+            Fetch { status: field.Status.none.raw(), found: true, record: row, head: Option.some(item) }
+        }
+    }
+}
+
+Point : Self {
+    pub fn route(self: &Self, model: &schema.Schema) -> Option<Route> {
+        early self.kind == Kind.forward => edge(self.tag.code, model)
+        early !model.has(self.tag.table) => Option.none
+        Option.some(Route { source: self.tag.table, target: self.tag.table })
+    }
+    fn select(self: &Self, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Option<Sheet> {
+        const table = self.tag.table
+        early self.kind == Kind.forward => self.follow(model, held, engine)
+        early self.kind == Kind.unique => self.lookup(model, held, engine)
+        const primary = record.encode(model, table, &self.body)?
+        Option.some(Sheet { table, data: read(table, &primary, held, engine) })
+    }
+    fn lookup(self: &Self, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Option<Sheet> {
+        const columns = query.lookup(self.tag.table, self.tag.code).encoded(model, &self.body)?
+        const index = self.tag.unique(&columns)
+        const got = engine.read(held, &index)
+        const table = self.tag.table
+        early got.tone != order.Tone.pass.raw() => Option.some(Sheet { table, data: got })
+        Option.some(Sheet { table, data: read(table, got.slice(), held, engine) })
+    }
+    fn follow(self: &Self, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Option<Sheet> {
+        const spec = model.route(self.tag.code)?
+        const primary = record.encode(model, spec.source, &self.body)?
+        const data = read(spec.source, &primary, held, engine)
+        early data.tone != order.Tone.pass.raw() => Option.some(Sheet { table: spec.source, data })
+        const row = record.unpack(model, spec.source, data.slice())?
+        const next = link.extract(spec, model, &row, &primary)
+        early next.state == link.State.empty.raw() => Option.some(Sheet { table: spec.target, data: snapshot.value(order.Tone.miss.raw()) })
+        early next.state != link.State.active.raw() => Option.none
+        Option.some(Sheet { table: spec.target, data: engine.read(held, &next.row) })
+    }
+    pub fn run(self: &Self, realm: &[u8; 32], model: &schema.Schema, engine: &var kernel.Engine) -> Fetch {
+        switch scope.pin(realm, engine) {
+            Option.none => miss(field.Status.fault.raw())
+            Option.some(opened) => {
+                let held = opened
+                const out = self.fetch(model, &held, engine)
+                early engine.release(&var held) != epoch.Status.none => miss(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+    fn fetch(self: &Self, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Fetch {
+        switch self.select(model, held, engine) {
+            Option.none => miss(field.Status.shape.raw())
+            Option.some(item) => item.open(model, held, engine)
+        }
+    }
+}
+
+Scan : Self {
+    pub fn route(self: &Self, model: &schema.Schema) -> Option<Route> {
+        early self.tag.table == 0 => edge(self.tag.code, model)
+        const index = model.find(self.tag)?
+        Option.some(Route { source: index.table, target: index.table })
+    }
+    pub fn lower(self: Self, value: tuple.Tuple, closed: bool) -> Scan {
+        Scan { low: Limit { value, closed, enabled: true }, ..self }
+    }
+    pub fn upper(self: Self, value: tuple.Tuple, closed: bool) -> Scan {
+        Scan { high: Limit { value, closed, enabled: true }, ..self }
+    }
+    pub fn take(self: Self, count: usize) -> Scan {
+        Scan { mode: Mode { count, ..self.mode }, ..self }
+    }
+    pub fn backward(self: Self) -> Scan {
+        Scan { mode: Mode { reverse: true, ..self.mode }, ..self }
+    }
+    pub fn after(self: Self, mark: &[u8]) -> Scan {
+        Scan { mark: field.copy(mark), mode: Mode { size: mark.len(), ..self.mode }, ..self }
+    }
+    fn base(self: &Self, model: &schema.Schema) -> Option<query.Query> {
+        early self.tag.table == 0 => query.reverse(self.tag.code, model, &self.link)
+        query.open(self.tag, model)
+    }
+    fn floor(self: &Self, base: query.Query, model: &schema.Schema) -> Option<query.Query> {
+        early !self.low.enabled => Option.some(base)
+        base.lower(model, &self.low.value, self.low.closed)
+    }
+    fn roof(self: &Self, base: query.Query, model: &schema.Schema) -> Option<query.Query> {
+        early !self.high.enabled => Option.some(base)
+        base.upper(model, &self.high.value, self.high.closed)
+    }
+    fn shape(self: &Self, model: &schema.Schema) -> Option<query.Query> {
+        const lower = self.floor(self.base(model)?, model)?
+        const upper = self.roof(lower, model)?
+        const out = upper.take(self.mode.count).after(&self.mark[..self.mode.size])
+        early self.mode.reverse => Option.some(out.backward())
+        Option.some(out)
+    }
+    pub fn run(self: &Self, realm: &[u8; 32], model: &schema.Schema, engine: &var kernel.Engine) -> query.Page {
+        switch self.shape(model) {
+            Option.none => query.empty(field.Status.shape.raw())
+            Option.some(plan) => (Window { plan, realm: *realm }).page(model, engine)
+        }
+    }
+    pub fn count(self: &Self, realm: &[u8; 32], model: &schema.Schema, engine: &var kernel.Engine) -> Count {
+        switch self.shape(model) {
+            Option.none => Count { status: field.Status.shape.raw(), count: 0 }
+            Option.some(plan) => (Window { plan, realm: *realm }).count(model, engine)
+        }
+    }
+}
+
+Window : Self {
+    fn page(self: Self, model: &schema.Schema, engine: &var kernel.Engine) -> query.Page {
+        switch scope.pin(&self.realm, engine) {
+            Option.none => query.empty(field.Status.fault.raw())
+            Option.some(opened) => {
+                let held = opened
+                const out = self.plan.collect(model, &held, &var engine.store)
+                early engine.release(&var held) != epoch.Status.none => query.empty(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+    fn count(self: Self, model: &schema.Schema, engine: &var kernel.Engine) -> Count {
+        switch scope.pin(&self.realm, engine) {
+            Option.none => Count { status: field.Status.fault.raw(), count: 0 }
+            Option.some(opened) => {
+                let held = opened
+                const out = tally(self.plan, model, &held, engine)
+                early engine.release(&var held) != epoch.Status.none => Count { status: field.Status.fault.raw(), count: 0 }
+                out
+            }
+        }
+    }
+}
+
+fn tally(plan: query.Query, model: &schema.Schema, held: &snapshot.Snapshot, engine: &var kernel.Engine) -> Count {
+    let scan = plan
+    let total: u64 = 0
+    let status = field.Status.none.raw()
+    loop {
+        const out = scan.collect(model, held, &var engine.store)
+        status = out.status
+        early status != field.Status.none.raw() => break
+        total += out.count.as<u64>()
+        early !out.more => break
+        scan = scan.after(out.slice())
+    }
+    early status != field.Status.none.raw() => Count { status, count: 0 }
+    Count { status, count: total }
+}

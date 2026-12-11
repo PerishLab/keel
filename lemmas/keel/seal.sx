@@ -89,3 +89,14 @@ pub fn write(into: &var [u8], at: usize, value: u64, count: usize) {
         into[at + index] = (value >> shift).as<u8>()
     }
 }
+
+pub fn words(state: Sum, data: &[u64]) -> Sum {
+    const width: usize = 8
+    let next = state
+    for word in 0..data.len() {
+        let raw: [u8; 8] = [0; 8]
+        write(&var raw, 0, data[word], width)
+        next = fold(next, &raw)
+    }
+    next
+}

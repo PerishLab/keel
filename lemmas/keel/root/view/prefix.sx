@@ -41,3 +41,33 @@ pub fn match(head: &[u8], key: &[u8]) -> bool {
     }
     true
 }
+
+pub fn copy(raw: &[u8]) -> List<u8> {
+    let out = List.filled(raw.len(), blank)
+    (&var out).copy(raw)
+    out
+}
+
+pub fn join(head: &[u8], tail: &[u8]) -> List<u8> {
+    let out = List.filled(head.len() + tail.len(), blank)
+    for spot in 0..head.len() {
+        out[spot] = head[spot]
+    }
+    for spot in 0..tail.len() {
+        out[head.len() + spot] = tail[spot]
+    }
+    out
+}
+
+fn shift(head: &[u8], edge: &bound.Bound, limit: &bound.Bound) -> bound.Bound {
+    early edge.kind == bound.Kind.open.raw() => limit.clone()
+    const key = join(head, edge.slice())
+    early edge.kind == bound.Kind.included.raw() => bound.included(&key)
+    bound.excluded(&key)
+}
+
+pub fn within(head: &[u8], span: range.Range) -> range.Range {
+    early head.len() == 0 => span
+    const limit = from(head)
+    range.span(shift(head, &span.lower, &limit.lower), shift(head, &span.upper, &limit.upper))
+}

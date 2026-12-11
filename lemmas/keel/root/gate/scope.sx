@@ -1,0 +1,64 @@
+import keel.root.command.{entry, stamp}
+import keel.root.engine.kernel
+import keel.root.view.{prefix, snapshot}
+import keel.space.model.key
+
+const blank: u8 = 0
+const word: usize = 8
+pub const start: usize = 1
+pub const width: usize = start + stamp.width
+
+pub enum Space: u8 {
+    data = 128
+    seal = 129
+    audit = 130
+    control = 131
+}
+
+Space : Copy {}
+
+pub enum Status: u8 {
+    unsealed = 13
+    denied = 14
+    sealed = 15
+    mismatch = 16
+    reserved = 17
+}
+
+Status : Copy {}
+
+pub fn head(domain: &[u8; 32]) -> List<u8> {
+    let out = List.filled(width, blank)
+    out[0] = Space.data.raw()
+    key.paste(&var out, start, domain)
+    out
+}
+
+pub fn slot(space: Space, value: u64) -> List<u8> {
+    let out = List.filled(start + word, blank)
+    out[0] = space.raw()
+    key.write(&var out, start, value, word)
+    out
+}
+
+pub fn mark(who: [u8; 32], engine: &kernel.Engine) -> Option<stamp.Stamp> {
+    const water = engine.water()
+    const last: u64 = 0xffffffffffffffff
+    early water.time == last || water.lsn == last => Option.none
+    Option.some(stamp.make(water.time + 1, who, stamp.zero))
+}
+
+pub fn pin(realm: &[u8; 32], engine: &var kernel.Engine) -> Option<snapshot.Snapshot> {
+    const held = engine.snapshot()?
+    const lead = head(realm)
+    Option.some(held.scope(&lead))
+}
+
+pub fn frame(batch: &entry.Batch, lead: &[u8]) -> Option<entry.Batch> {
+    let out = entry.open()
+    for spot in 0..batch.size() {
+        const target = prefix.join(lead, batch.key(spot))
+        out = out.push(batch.kind(spot), &target, batch.value(spot))?
+    }
+    Option.some(out)
+}
