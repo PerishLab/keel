@@ -1,0 +1,295 @@
+import keel.space.model.{field, key, schema, tuple}
+import keel.tree.order
+
+const magic: u8 = 0x52
+const version: u8 = 1
+const blank: u8 = 0
+
+enum Unit: usize {
+    short = 2
+    wide = 4
+    head = 6
+    word = 8
+    floor = 16
+}
+
+Unit : Copy {}
+
+pub struct Record {
+    pub count: usize
+    pub values: tuple.Tuple
+}
+
+pub struct Patch {
+    pub primary: tuple.Tuple
+    slots: List<u64>
+    values: tuple.Tuple
+}
+
+pub struct Merge {
+    pub status: u8
+    pub record: Record
+}
+
+struct Cursor {
+    at: usize
+}
+
+Cursor : Copy {}
+
+pub fn open() -> Record {
+    Record { count: 0, values: tuple.open() }
+}
+
+pub fn patch(primary: tuple.Tuple) -> Patch {
+    const zero: u64 = 0
+    Patch { primary, slots: List.filled(Unit.floor.raw(), zero), values: tuple.open() }
+}
+
+fn measure(item: &field.Value) -> usize {
+    early item.kind == 0 => 1
+    early item.kind == field.Kind.flag.raw() => Unit.short.raw()
+    early item.kind <= field.Kind.code.raw() => 1 + Unit.word.raw()
+    early item.kind == field.Kind.fixed.raw() => 1 + Unit.short.raw() + item.size
+    1 + Unit.wide.raw() + item.size
+}
+
+fn verify(spec: Option<field.Field>, item: Option<field.Value>) -> u8 {
+    switch spec {
+        Option.none => field.Status.shape.raw()
+        Option.some(meta) => inspect(meta, item)
+    }
+}
+
+fn inspect(meta: field.Field, item: Option<field.Value>) -> u8 {
+    switch item {
+        Option.none => field.Status.shape.raw()
+        Option.some(value) => meta.check(&value)
+    }
+}
+
+Cursor : Self {
+    fn put(self: Self, into: &var [u8], octet: u8) -> usize {
+        into[self.at] = octet
+        self.at + 1
+    }
+    fn store(self: Self, into: &var [u8], word: u64) -> usize {
+        key.write(into, self.at, word, Unit.word.raw())
+        self.at + Unit.word.raw()
+    }
+    fn write(self: Self, into: &var [u8], item: &field.Value) -> usize {
+        into[self.at] = item.kind
+        const next = Cursor { at: self.at + 1 }
+        early item.kind == 0 => next.at
+        early item.kind == field.Kind.flag.raw() => next.put(into, item.word.as<u8>())
+        early item.kind <= field.Kind.code.raw() => next.store(into, item.word)
+        const width = order.pick(item.kind == field.Kind.fixed.raw(), Unit.short.raw().as<u64>(), Unit.wide.raw().as<u64>()).as<usize>()
+        key.write(into, next.at, item.size.as<u64>(), width)
+        key.paste(into, next.at + width, item.slice())
+    }
+    fn numeric(self: Self, raw: &[u8], kind: u8) -> Option<tuple.Step> {
+        early raw.len() - self.at < Unit.word.raw() => Option.none
+        const word = key.read(raw, self.at, Unit.word.raw())
+        const next = self.at + Unit.word.raw()
+        early kind == field.Kind.whole.raw() => Option.some(tuple.Step { value: field.whole(word), next })
+        early kind == field.Kind.signed.raw() => Option.some(tuple.Step { value: field.signed(word.as<i64>()), next })
+        early kind == field.Kind.time.raw() => Option.some(tuple.Step { value: field.time(word), next })
+        Option.some(tuple.Step { value: field.code(word), next })
+    }
+    fn bytes(self: Self, raw: &[u8], kind: u8, width: usize) -> Option<tuple.Step> {
+        early raw.len() - self.at < width => Option.none
+        const size = key.read(raw, self.at, width).as<usize>()
+        const body = self.at + width
+        early raw.len() - body < size => Option.none
+        const slice = &raw[body..body + size]
+        const next = body + size
+        early kind == field.Kind.fixed.raw() => Option.some(tuple.Step { value: field.token(slice), next })
+        early kind == field.Kind.text.raw() => Option.some(tuple.Step { value: field.words(slice), next })
+        Option.some(tuple.Step { value: field.raw(slice), next })
+    }
+    fn read(self: Self, raw: &[u8]) -> Option<tuple.Step> {
+        early self.at >= raw.len() => Option.none
+        const kind = raw[self.at]
+        const body = Cursor { at: self.at + 1 }
+        early kind == 0 => Option.some(tuple.Step { value: field.null(), next: body.at })
+        early kind == field.Kind.flag.raw() && (raw.len() - body.at < 1 || raw[body.at] > 1) => Option.none
+        early kind == field.Kind.flag.raw() => Option.some(tuple.Step { value: field.flag(raw[body.at] == 1), next: body.at + 1 })
+        early kind <= field.Kind.code.raw() => body.numeric(raw, kind)
+        early kind == field.Kind.fixed.raw() => body.bytes(raw, kind, Unit.short.raw())
+        early kind == field.Kind.text.raw() || kind == field.Kind.bytes.raw() => body.bytes(raw, kind, Unit.wide.raw())
+        Option.none
+    }
+}
+
+pub fn unpack(model: &schema.Schema, table: u16, raw: &[u8]) -> Option<Record> {
+    early raw.len() < Unit.head.raw() || raw[0] != magic || raw[1] != version => Option.none
+    const got = key.read(raw, Unit.short.raw(), Unit.short.raw()).as<u16>()
+    const count = key.read(raw, Unit.wide.raw(), Unit.short.raw()).as<usize>()
+    early got != table || count != model.count(table) => Option.none
+    let out = open()
+    let at = Unit.head.raw()
+    for slot in 0..count {
+        const step = Cursor { at }.read(raw)?
+        at = step.next
+        out = out.push(step.value)?
+    }
+    early at != raw.len() => Option.none
+    early out.check(model, table) != field.Status.none.raw() => Option.none
+    Option.some(out)
+}
+
+pub fn encode(model: &schema.Schema, table: u16, items: &tuple.Tuple) -> Option<List<u8>> {
+    const total = model.keys(table)
+    early total == 0 || items.size() != total => Option.none
+    for spot in 0..total {
+        const slot = model.key(table, spot)?
+        const spec = model.column(table, slot)?
+        const item = items.at(spot)?
+        early spec.check(&item) != field.Status.none.raw() => Option.none
+    }
+    tuple.encode(items)
+}
+
+Record : Self {
+    pub fn push(self: &Self, item: field.Value) -> Option<Record> {
+        const next = self.values.push(item)?
+        Option.some(Record { count: next.size(), values: next })
+    }
+    pub fn size(self: &Self) -> usize {
+        self.values.size()
+    }
+    pub fn at(self: &Self, slot: usize) -> Option<field.Value> {
+        self.values.at(slot)
+    }
+    pub fn same(self: &Self, other: &Record) -> bool {
+        self.values.same(&other.values)
+    }
+    pub fn check(self: &Self, model: &schema.Schema, table: u16) -> u8 {
+        early !model.has(table) || model.keys(table) == 0 => field.Status.shape.raw()
+        const total = model.count(table)
+        early self.size() != total => field.Status.shape.raw()
+        for slot in 0..total {
+            const code = verify(model.column(table, slot), self.at(slot))
+            early code != field.Status.none.raw() => code
+        }
+        field.Status.none.raw()
+    }
+    pub fn pack(self: &Self, model: &schema.Schema, table: u16) -> Option<List<u8>> {
+        early self.check(model, table) != field.Status.none.raw() => Option.none
+        const total = self.size()
+        let bytes = Unit.head.raw()
+        for slot in 0..total {
+            const item = self.at(slot)?
+            bytes += measure(&item)
+        }
+        let out = List.filled(bytes, blank)
+        out[0] = magic
+        out[1] = version
+        key.write(&var out, Unit.short.raw(), table.as<u64>(), Unit.short.raw())
+        key.write(&var out, Unit.wide.raw(), total.as<u64>(), Unit.short.raw())
+        let at = Unit.head.raw()
+        for slot in 0..total {
+            const item = self.at(slot)?
+            at = Cursor { at }.write(&var out, &item)
+        }
+        early at != bytes => Option.none
+        Option.some(out)
+    }
+    pub fn primary(self: &Self, model: &schema.Schema, table: u16) -> Option<tuple.Tuple> {
+        const total = model.keys(table)
+        early total == 0 => Option.none
+        let out = tuple.open()
+        for spot in 0..total {
+            const item = self.at(model.key(table, spot)?)?
+            out = out.push(item)?
+        }
+        Option.some(out)
+    }
+    pub fn project(self: &Self, model: &schema.Schema, start: usize, count: usize) -> Option<tuple.Tuple> {
+        early count == 0 => Option.none
+        let out = tuple.open()
+        for offset in 0..count {
+            const item = self.at(model.slot(start + offset))?
+            out = out.push(item)?
+        }
+        Option.some(out)
+    }
+    pub fn key(self: &Self, model: &schema.Schema, table: u16) -> Option<List<u8>> {
+        const items = self.primary(model, table)?
+        encode(model, table, &items)
+    }
+    pub fn set(self: &Self, target: usize, item: field.Value) -> Option<Record> {
+        early target >= self.size() => Option.none
+        let out = open()
+        for slot in 0..self.size() {
+            const pick = self.pick(slot, target, &item)?
+            out = out.push(pick)?
+        }
+        Option.some(out)
+    }
+    fn pick(self: &Self, slot: usize, target: usize, item: &field.Value) -> Option<field.Value> {
+        early slot == target => Option.some(item.clone())
+        self.at(slot)
+    }
+    fn swap(self: &Self, slot: usize, item: Option<field.Value>) -> Record {
+        switch item {
+            Option.none => open()
+            Option.some(value) => switch self.set(slot, value) {
+                Option.none => open()
+                Option.some(next) => next
+            }
+        }
+    }
+}
+
+fn copy(base: &Record, limit: usize) -> Option<Record> {
+    let out = open()
+    for slot in 0..limit {
+        const item = base.at(slot)?
+        out = out.push(item)?
+    }
+    Option.some(out)
+}
+
+Patch : Self {
+    pub fn set(self: &Self, slot: usize, item: field.Value) -> Option<Patch> {
+        const count = self.values.size()
+        for index in 0..count {
+            early self.slots[index].as<usize>() == slot => Option.none
+        }
+        const values = self.values.push(item)?
+        let slots = key.expand(&self.slots, key.Span { need: count + 1, used: count })
+        slots[count] = slot.as<u64>()
+        let primary = tuple.open()
+        for spot in 0..self.primary.size() {
+            primary = primary.push(self.primary.at(spot)?)?
+        }
+        Option.some(Patch { primary, slots, values })
+    }
+    pub fn size(self: &Self) -> usize {
+        self.values.size()
+    }
+    pub fn apply(self: &Self, model: &schema.Schema, table: u16, base: &Record) -> Merge {
+        early !model.has(table) || self.size() == 0 => Merge { status: field.Status.shape.raw(), record: open() }
+        const limit = model.count(table)
+        const cloned = copy(base, limit)
+        switch cloned {
+            Option.none => Merge { status: field.Status.shape.raw(), record: open() }
+            Option.some(start) => self.fold(model, table, start)
+        }
+    }
+    fn fold(self: &Self, model: &schema.Schema, table: u16, start: Record) -> Merge {
+        const limit = model.count(table)
+        let current = start
+        for index in 0..self.size() {
+            const slot = self.slots[index].as<usize>()
+            early slot >= limit || model.pinned(table, slot) => Merge { status: field.Status.shape.raw(), record: open() }
+            const bad = verify(model.column(table, slot), self.values.at(index))
+            early bad != field.Status.none.raw() => Merge { status: bad, record: open() }
+            current = current.swap(slot, self.values.at(index))
+            early current.size() != limit => Merge { status: field.Status.fault.raw(), record: open() }
+        }
+        const done = current.check(model, table)
+        Merge { status: done, record: current }
+    }
+}

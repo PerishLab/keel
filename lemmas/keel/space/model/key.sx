@@ -1,0 +1,149 @@
+import keel.space.model.field
+import keel.tree.order
+
+const blank: u8 = 0
+const bits: u64 = 8
+
+enum Size: usize {
+    short = 2
+    lead = 3
+    wide = 5
+}
+
+Size : Copy {}
+
+pub enum Space: u8 {
+    row = 1
+    unique = 2
+    index = 3
+    link = 4
+}
+
+Space : Copy {}
+
+pub struct Tag {
+    pub table: u16
+    pub code: u16
+}
+
+Tag : Copy {}
+
+pub struct Span {
+    pub need: usize
+    pub used: usize
+}
+
+Span : Copy {}
+
+pub fn write(into: &var [u8], at: usize, value: u64, count: usize) {
+    for index in 0..count {
+        const shift = (count - 1 - index).as<u64>() * bits
+        into[at + index] = (value >> shift).as<u8>()
+    }
+}
+
+pub fn read(raw: &[u8], at: usize, count: usize) -> u64 {
+    let value: u64 = 0
+    for index in 0..count {
+        const shift = (count - 1 - index).as<u64>() * bits
+        value = value | (raw[at + index].as<u64>() << shift)
+    }
+    value
+}
+
+pub fn paste(into: &var [u8], offset: usize, from: &[u8]) -> usize {
+    for index in 0..from.len() {
+        into[offset + index] = from[index]
+    }
+    offset + from.len()
+}
+
+pub fn join(left: &[u8], right: &[u8]) -> List<u8> {
+    const total = left.len() + right.len()
+    early total == 0 => field.empty()
+    let out = List.filled(total, blank)
+    paste(&var out, 0, left)
+    paste(&var out, left.len(), right)
+    out
+}
+
+pub fn expand(old: &[u64], span: Span) -> List<u64> {
+    const zero: u64 = 0
+    let size = order.pick(old.len() == 0, 1, old.len().as<u64>()).as<usize>()
+    loop {
+        early size >= span.need => break
+        size = size * 2
+    }
+    let next = List.filled(size, zero)
+    for index in 0..span.used {
+        next[index] = old[index]
+    }
+    next
+}
+
+pub fn widen(old: &[u8], span: Span) -> List<u8> {
+    let size = order.pick(old.len() == 0, 1, old.len().as<u64>()).as<usize>()
+    loop {
+        early size >= span.need => break
+        size = size * 2
+    }
+    let next = List.filled(size, blank)
+    paste(&var next, 0, &old[..span.used])
+    next
+}
+
+pub fn store(list: &[u64], at: usize, row: &[u64]) -> List<u64> {
+    let out = expand(list, Span { need: at + row.len(), used: at })
+    for index in 0..row.len() {
+        out[at + index] = row[index]
+    }
+    out
+}
+
+pub fn row(table: u16, primary: &[u8]) -> List<u8> {
+    let out = List.filled(Size.lead.raw() + primary.len(), blank)
+    out[0] = Space.row.raw()
+    write(&var out, 1, table.as<u64>(), Size.short.raw())
+    paste(&var out, Size.lead.raw(), primary)
+    out
+}
+
+pub fn target(table: u16, primary: &[u8]) -> List<u8> {
+    let out = List.filled(Size.lead.raw() + primary.len(), blank)
+    out[0] = Space.link.raw()
+    write(&var out, 1, table.as<u64>(), Size.short.raw())
+    paste(&var out, Size.lead.raw(), primary)
+    out
+}
+
+Tag : Self {
+    pub fn head(self: Self, space: u8) -> List<u8> {
+        let out = List.filled(Size.wide.raw(), blank)
+        out[0] = space
+        write(&var out, 1, self.table.as<u64>(), Size.short.raw())
+        write(&var out, Size.lead.raw(), self.code.as<u64>(), Size.short.raw())
+        out
+    }
+    pub fn unique(self: Self, columns: &[u8]) -> List<u8> {
+        const front = self.head(Space.unique.raw())
+        join(&front, columns)
+    }
+    pub fn index(self: Self, columns: &[u8], primary: &[u8]) -> List<u8> {
+        const front = self.head(Space.index.raw())
+        const middle = join(&front, columns)
+        join(&middle, primary)
+    }
+    pub fn group(self: Self, base: &[u8]) -> List<u8> {
+        let tail = List.filled(Size.short.raw(), blank)
+        write(&var tail, 0, self.code.as<u64>(), Size.short.raw())
+        join(base, &tail)
+    }
+    pub fn edge(self: Self, base: &[u8], primary: &[u8]) -> List<u8> {
+        const step = Size.short.raw()
+        let middle = List.filled(step * 2, blank)
+        write(&var middle, 0, self.code.as<u64>(), step)
+        write(&var middle, step, self.table.as<u64>(), step)
+        const front = join(base, &middle)
+        join(&front, primary)
+    }
+}

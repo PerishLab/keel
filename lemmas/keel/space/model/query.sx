@@ -1,0 +1,299 @@
+import keel.root.engine.kernel
+import keel.root.journal.writer
+import keel.root.view.{bound, cursor, prefix, range, snapshot}
+import keel.space.epoch
+import keel.space.model.{field, index, key, link, record, schema, tuple}
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+enum Limit: usize {
+    pair = 2
+    floor = 16
+    bytes = 128
+    ceiling = 256
+}
+
+Limit : Copy {}
+
+pub struct Lookup {
+    pub tag: key.Tag
+    pub indirect: bool
+}
+
+Lookup : Copy {}
+
+pub struct Fetch {
+    pub status: u8
+    pub found: bool
+    pub record: record.Record
+}
+
+pub struct Page {
+    pub status: u8
+    pub count: usize
+    pub more: bool
+    offsets: List<u64>
+    rows: List<u8>
+    anchor: List<u8>
+}
+
+pub struct Query {
+    pub tag: key.Tag
+    pub limit: usize
+    pub reverse: bool
+    span: range.Range
+    anchor: List<u8>
+    size: usize
+}
+
+pub fn lookup(table: u16, code: u16) -> Lookup {
+    Lookup { tag: key.Tag { table, code }, indirect: false }
+}
+
+fn missed(status: u8) -> Fetch {
+    Fetch { status, found: false, record: record.open() }
+}
+
+fn empty(status: u8) -> Page {
+    Page { status, count: 0, more: false, offsets: List.filled(Limit.floor.raw() * Limit.pair.raw(), zero), rows: List.filled(Limit.bytes.raw(), blank), anchor: field.empty() }
+}
+
+fn tighten(low: bool, left: &bound.Bound, right: &bound.Bound) -> bound.Bound {
+    const open = bound.Kind.open.raw()
+    early left.kind == open => right.clone()
+    early right.kind == open => left.clone()
+    const sign = order.rank(left.slice(), right.slice())
+    early low && sign < 0 => right.clone()
+    early low && sign > 0 => left.clone()
+    early !low && sign < 0 => left.clone()
+    early !low && sign > 0 => right.clone()
+    early right.kind == bound.Kind.excluded.raw() => right.clone()
+    left.clone()
+}
+
+fn head(unique: bool, tag: key.Tag) -> List<u8> {
+    const space = order.pick(unique, key.Space.unique.raw().as<u64>(), key.Space.index.raw().as<u64>()).as<u8>()
+    tag.head(space)
+}
+
+fn unpack(table: u16, got: &snapshot.Value, model: &schema.Schema) -> Fetch {
+    early got.tone == order.Tone.miss.raw() => missed(field.Status.none.raw())
+    early got.tone != order.Tone.pass.raw() => missed(field.Status.fault.raw())
+    switch record.unpack(model, table, got.slice()) {
+        Option.none => missed(field.Status.corrupt.raw())
+        Option.some(found) => Fetch { status: field.Status.none.raw(), found: true, record: found }
+    }
+}
+
+pub fn open(tag: key.Tag, model: &schema.Schema) -> Option<Query> {
+    const item = model.find(tag)?
+    const base = head(item.unique, tag)
+    Option.some(Query { tag, limit: Limit.ceiling.raw(), reverse: false, span: prefix.from(&base), anchor: field.empty(), size: 0 })
+}
+
+pub fn reverse(code: u16, model: &schema.Schema, target: &tuple.Tuple) -> Option<Query> {
+    const edge = model.route(code)?
+    const goal = record.encode(model, edge.target, target)?
+    const base = key.target(edge.target, &goal)
+    const tag = key.Tag { table: edge.source, code: edge.code }
+    const group = tag.group(&base)
+    Option.some(Query { tag, limit: Limit.ceiling.raw(), reverse: false, span: prefix.from(&group), anchor: field.empty(), size: 0 })
+}
+
+Lookup : Self {
+    fn probe(self: Self, target: &[u8], snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> snapshot.Value {
+        const first = engine.read(snap, target)
+        early !self.indirect || first.tone != order.Tone.pass.raw() => first
+        const base = key.row(self.tag.table, first.slice())
+        engine.read(snap, &base)
+    }
+    fn read(self: Self, target: &[u8], model: &schema.Schema, engine: &var kernel.Engine) -> Fetch {
+        switch engine.snapshot() {
+            Option.none => missed(field.Status.fault.raw())
+            Option.some(opened) => {
+                let snap = opened
+                const got = self.probe(target, &snap, engine)
+                const out = unpack(self.tag.table, &got, model)
+                const closed = engine.release(&var snap)
+                early closed != epoch.Status.none => missed(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+    pub fn get(self: Self, model: &schema.Schema, primary: &tuple.Tuple, engine: &var kernel.Engine) -> Fetch {
+        early !model.has(self.tag.table) => missed(field.Status.shape.raw())
+        switch record.encode(model, self.tag.table, primary) {
+            Option.none => missed(field.Status.kind.raw())
+            Option.some(bytes) => {
+                const target = key.row(self.tag.table, &bytes)
+                Lookup { indirect: false, ..self }.read(&target, model, engine)
+            }
+        }
+    }
+    fn encoded(self: Self, model: &schema.Schema, columns: &tuple.Tuple) -> Option<List<u8>> {
+        const item = model.find(self.tag)?
+        early !item.unique || columns.size() != item.count => Option.none
+        index.prefix(item, model, columns)
+    }
+    pub fn unique(self: Self, model: &schema.Schema, columns: &tuple.Tuple, engine: &var kernel.Engine) -> Fetch {
+        switch self.encoded(model, columns) {
+            Option.none => missed(field.Status.shape.raw())
+            Option.some(bytes) => {
+                const target = self.tag.unique(&bytes)
+                Lookup { indirect: true, ..self }.read(&target, model, engine)
+            }
+        }
+    }
+    pub fn forward(self: Self, model: &schema.Schema, item: &record.Record, engine: &var kernel.Engine) -> Fetch {
+        switch model.route(self.tag.code) {
+            Option.none => missed(field.Status.shape.raw())
+            Option.some(edge) => {
+                const stub = field.empty()
+                const out = link.extract(edge, model, item, &stub)
+                early out.state == link.State.empty.raw() => missed(field.Status.none.raw())
+                early out.state != link.State.active.raw() => missed(field.Status.blank.raw())
+                lookup(edge.target, 0).read(&out.row, model, engine)
+            }
+        }
+    }
+}
+
+Page : Self {
+    pub fn slice(self: &Self) -> &[u8] {
+        early self.count == 0 => &self.anchor[..0]
+        &self.anchor
+    }
+    pub fn raw(self: &Self, spot: usize) -> Option<&[u8]> {
+        early spot >= self.count => Option.none
+        const base = spot * Limit.pair.raw()
+        const start = self.offsets[base].as<usize>()
+        const size = self.offsets[base + 1].as<usize>()
+        Option.some(&self.rows[start..start + size])
+    }
+    pub fn at(self: &Self, model: &schema.Schema, table: u16, spot: usize) -> Option<record.Record> {
+        const bytes = self.raw(spot)?
+        record.unpack(model, table, bytes)
+    }
+    fn used(self: &Self) -> usize {
+        early self.count == 0 => 0
+        const last = (self.count - 1) * Limit.pair.raw()
+        (self.offsets[last] + self.offsets[last + 1]).as<usize>()
+    }
+    fn add(self: Self, body: &[u8], mark: &[u8]) -> Page {
+        let out = self
+        const used = out.used()
+        const need = (out.count + 1) * Limit.pair.raw()
+        out.offsets = key.expand(&out.offsets, key.Span { need, used: out.count * Limit.pair.raw() })
+        out.rows = key.widen(&out.rows, key.Span { need: used + body.len(), used })
+        key.paste(&var out.rows, used, body)
+        const base = out.count * Limit.pair.raw()
+        out.offsets[base] = used.as<u64>()
+        out.offsets[base + 1] = body.len().as<u64>()
+        out.count += 1
+        out.anchor = field.copy(mark)
+        out
+    }
+}
+
+Query : Self {
+    fn compose(self: &Self, model: &schema.Schema, columns: &tuple.Tuple) -> Option<List<u8>> {
+        const item = model.find(self.tag)?
+        const lead = head(item.unique, self.tag)
+        const tail = index.prefix(item, model, columns)?
+        Option.some(key.join(&lead, &tail))
+    }
+    pub fn prefix(self: Self, model: &schema.Schema, columns: &tuple.Tuple) -> Option<Query> {
+        early columns.size() == 0 => Option.some(self)
+        const full = self.compose(model, columns)?
+        const next = prefix.from(&full)
+        Option.some(Query { span: range.span(tighten(true, &self.span.lower, &next.lower), tighten(false, &self.span.upper, &next.upper)), ..self })
+    }
+    pub fn lower(self: Self, model: &schema.Schema, columns: &tuple.Tuple, closed: bool) -> Option<Query> {
+        const full = self.compose(model, columns)?
+        const hit = bound.included(&full)
+        early closed => Option.some(Query { span: range.span(tighten(true, &self.span.lower, &hit), self.span.upper.clone()), ..self })
+        const next = prefix.from(&full).upper
+        early next.kind == bound.Kind.open.raw() => Option.some(Query { span: range.span(hit, bound.excluded(&full)), ..self })
+        const step = bound.included(next.slice())
+        Option.some(Query { span: range.span(tighten(true, &self.span.lower, &step), self.span.upper.clone()), ..self })
+    }
+    pub fn upper(self: Self, model: &schema.Schema, columns: &tuple.Tuple, closed: bool) -> Option<Query> {
+        const full = self.compose(model, columns)?
+        const cut = bound.excluded(&full)
+        early !closed => Option.some(Query { span: range.span(self.span.lower.clone(), tighten(false, &self.span.upper, &cut)), ..self })
+        const next = prefix.from(&full).upper
+        Option.some(Query { span: range.span(self.span.lower.clone(), tighten(false, &self.span.upper, &next)), ..self })
+    }
+    pub fn take(self: Self, count: usize) -> Query {
+        Query { limit: count, ..self }
+    }
+    pub fn backward(self: Self) -> Query {
+        Query { reverse: true, ..self }
+    }
+    pub fn after(self: Self, mark: &[u8]) -> Query {
+        Query { anchor: field.copy(mark), size: mark.len(), ..self }
+    }
+    fn start(self: &Self, scan: &var cursor.Cursor, store: &var writer.Store) -> u64 {
+        early self.reverse && self.size > 0 => scan.under(&self.anchor[..self.size], &var store.ring, &var store.disk)
+        early self.reverse => scan.last(&var store.ring, &var store.disk)
+        early self.size > 0 => scan.after(&self.anchor[..self.size], &var store.ring, &var store.disk)
+        scan.first(&var store.ring, &var store.disk)
+    }
+    fn step(self: &Self, scan: &var cursor.Cursor, store: &var writer.Store) -> u64 {
+        early self.reverse => scan.back(&var store.ring, &var store.disk)
+        scan.next(&var store.ring, &var store.disk)
+    }
+    fn walk(self: &Self, scan: &var cursor.Cursor, snap: &snapshot.Snapshot, store: &var writer.Store) -> Page {
+        const cap = order.pick(self.limit == 0, Limit.ceiling.raw().as<u64>(), self.limit.as<u64>()).as<usize>()
+        let out = empty(field.Status.none.raw())
+        let tone = self.start(scan, store)
+        loop {
+            early tone != order.Tone.pass.raw() => break
+            out.more = out.count >= cap
+            early out.more => break
+            const target = key.row(self.tag.table, scan.value())
+            const got = snap.get(&target, &var store.ring, &var store.disk)
+            out.status = order.pick(got.tone == order.Tone.pass.raw(), field.Status.none.raw().as<u64>(), field.Status.corrupt.raw().as<u64>()).as<u8>()
+            early got.tone != order.Tone.pass.raw() => break
+            out = out.add(got.slice(), scan.key())
+            tone = self.step(scan, store)
+        }
+        early out.status != field.Status.none.raw() => empty(out.status)
+        early tone != order.Tone.pass.raw() && tone != order.Tone.miss.raw() => empty(field.Status.fault.raw())
+        out
+    }
+    fn verify(self: &Self, model: &schema.Schema, page: Page) -> Page {
+        early page.status != field.Status.none.raw() => page
+        for spot in 0..page.count {
+            const valid = switch page.at(model, self.tag.table, spot) {
+                Option.none => false
+                Option.some(item) => item.size() > 0
+            }
+            early !valid => empty(field.Status.corrupt.raw())
+        }
+        page
+    }
+    fn collect(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Page {
+        switch cursor.open(snap, self.span.clone()) {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(opened) => {
+                let scan = opened
+                self.verify(model, self.walk(&var scan, snap, store))
+            }
+        }
+    }
+    pub fn run(self: &Self, model: &schema.Schema, engine: &var kernel.Engine) -> Page {
+        switch engine.snapshot() {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(opened) => {
+                let snap = opened
+                const out = self.collect(model, &snap, &var engine.store)
+                const closed = engine.release(&var snap)
+                early closed != epoch.Status.none => empty(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+}

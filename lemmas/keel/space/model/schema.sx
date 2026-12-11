@@ -1,0 +1,299 @@
+import keel.space.model.{field, key, tuple}
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+const shift: u64 = 32
+const mask: u64 = 0xffffffff
+
+enum Meta: usize {
+    tables = 0
+    names = 1
+    fields = 2
+    indexes = 3
+    links = 4
+    slots = 5
+    wide = 6
+    floor = 64
+}
+
+Meta : Copy {}
+
+pub struct Index {
+    pub table: u16
+    pub code: u16
+    pub unique: bool
+    pub start: usize
+    pub count: usize
+}
+
+Index : Copy {}
+
+pub struct Link {
+    pub code: u16
+    pub source: u16
+    pub target: u16
+    pub start: usize
+    pub count: usize
+}
+
+Link : Copy {}
+
+pub struct Edge {
+    pub code: u16
+    pub source: u16
+    pub target: u16
+}
+
+Edge : Copy {}
+
+pub struct Count {
+    pub tables: usize
+    pub indexes: usize
+    pub links: usize
+}
+
+Count : Copy {}
+
+pub struct Schema {
+    tables: List<u64>
+    specs: List<u64>
+    marks: List<u64>
+    links: List<u64>
+    slots: List<u64>
+    names: List<u8>
+}
+
+pub fn open() -> Schema {
+    const room = Meta.floor.raw()
+    Schema { tables: List.filled(room, zero), specs: List.filled(room, zero), marks: List.filled(room, zero), links: List.filled(room, zero), slots: List.filled(room, zero), names: List.filled(room, blank) }
+}
+
+fn repeat(columns: &[usize], limit: usize) -> bool {
+    early columns.len() == 0 || columns.len() > tuple.limit => true
+    for left in 0..columns.len() {
+        early columns[left] >= limit => true
+        for right in left + 1..columns.len() {
+            early columns[left] == columns[right] => true
+        }
+    }
+    false
+}
+
+fn match(left: field.Field, right: field.Field) -> bool {
+    early left.kind != right.kind => false
+    early left.kind == field.Kind.fixed.raw() => left.width == right.width
+    true
+}
+
+Schema : Self {
+    fn base(self: &Self, table: u16) -> Option<usize> {
+        const step = Meta.wide.raw()
+        const total = self.tables[Meta.tables.raw()].as<usize>()
+        for index in 0..total {
+            const at = step + index * step
+            early self.tables[at].as<u16>() == table => Option.some(at)
+        }
+        Option.none
+    }
+    fn equal(self: &Self, start: usize, size: usize, text: &[u8]) -> bool {
+        order.rank(&self.names[start..start + size], text) == 0
+    }
+    fn hit(self: &Self, table: u16, index: usize, text: &[u8]) -> bool {
+        const step = Meta.wide.raw()
+        const at = order.pick(table == 0, (step + index * step).as<u64>(), (index * step).as<u64>()).as<usize>()
+        early table == 0 => self.equal(self.tables[at + 1].as<usize>(), self.tables[at + 2].as<usize>(), text)
+        early self.specs[at].as<u16>() != table => false
+        const pack = self.specs[at + Meta.slots.raw()]
+        self.equal((pack >> shift).as<usize>(), (pack & mask).as<usize>(), text)
+    }
+    fn scan(self: &Self, table: u16, text: &[u8]) -> bool {
+        const total = order.pick(table == 0, self.tables[Meta.tables.raw()], self.tables[Meta.fields.raw()]).as<usize>()
+        for index in 0..total {
+            early self.hit(table, index, text) => true
+        }
+        false
+    }
+    fn fresh(self: &Self, code: u16, slice: &[u8]) -> bool {
+        early code == 0 || slice.len() == 0 => false
+        field.legal(slice) && !self.has(code) && !self.scan(0, slice)
+    }
+    fn save(self: Self, text: &[u8]) -> Schema {
+        let out = self
+        const used = out.tables[Meta.names.raw()].as<usize>()
+        out.names = key.widen(&out.names, key.Span { need: used + text.len(), used })
+        out.tables[Meta.names.raw()] = key.paste(&var out.names, used, text).as<u64>()
+        out
+    }
+    fn push(self: Self, columns: &[usize]) -> Schema {
+        let out = self
+        const used = out.tables[Meta.slots.raw()].as<usize>()
+        out.slots = key.expand(&out.slots, key.Span { need: used + columns.len(), used })
+        for index in 0..columns.len() {
+            out.slots[used + index] = columns[index].as<u64>()
+        }
+        out.tables[Meta.slots.raw()] = (used + columns.len()).as<u64>()
+        out
+    }
+    pub fn resource(self: Self, code: u16, name: Text) -> Option<Schema> {
+        const label = field.text(name)
+        const slice = label.slice()
+        early !self.fresh(code, slice) => Option.none
+        const start = self.tables[Meta.names.raw()]
+        let out = self.save(slice)
+        const count = out.tables[Meta.tables.raw()].as<usize>()
+        const pack: [u64; 6] = [code.as<u64>(), start, slice.len().as<u64>(), 0, 0, 0]
+        out.tables = key.store(&out.tables, Meta.wide.raw() + count * Meta.wide.raw(), &pack)
+        out.tables[Meta.tables.raw()] = (count + 1).as<u64>()
+        Option.some(out)
+    }
+    pub fn field(self: Self, table: u16, name: Text, spec: field.Spec) -> Option<Schema> {
+        const row = self.base(table)?
+        const label = field.text(name)
+        const slice = label.slice()
+        early slice.len() == 0 || !field.legal(slice) => Option.none
+        early !field.check(spec) || self.scan(table, slice) => Option.none
+        const slot = self.tables[row + Meta.indexes.raw()].as<usize>()
+        early slot >= tuple.limit => Option.none
+        const start = self.tables[Meta.names.raw()]
+        let out = self.save(slice)
+        const total = out.tables[Meta.fields.raw()].as<usize>()
+        const pack: [u64; 6] = [table.as<u64>(), slot.as<u64>(), spec.kind.as<u64>(), order.pick(spec.optional, 1, 0), spec.width.as<u64>(), (start << shift) | slice.len().as<u64>()]
+        out.specs = key.store(&out.specs, total * Meta.wide.raw(), &pack)
+        out.tables[row + Meta.indexes.raw()] = (slot + 1).as<u64>()
+        out.tables[Meta.fields.raw()] = (total + 1).as<u64>()
+        Option.some(out)
+    }
+    pub fn primary(self: Self, table: u16, columns: &[usize]) -> Option<Schema> {
+        const row = self.base(table)?
+        early self.tables[row + Meta.slots.raw()] != 0 => Option.none
+        early repeat(columns, self.tables[row + Meta.indexes.raw()].as<usize>()) => Option.none
+        for index in 0..columns.len() {
+            early self.column(table, columns[index])?.optional => Option.none
+        }
+        const start = self.tables[Meta.slots.raw()]
+        let out = self.push(columns)
+        out.tables[row + Meta.links.raw()] = start
+        out.tables[row + Meta.slots.raw()] = columns.len().as<u64>()
+        Option.some(out)
+    }
+    pub fn mark(self: Self, tag: key.Tag, unique: bool, columns: &[usize]) -> Option<Schema> {
+        const row = self.base(tag.table)?
+        early tag.code == 0 || repeat(columns, self.tables[row + Meta.indexes.raw()].as<usize>()) => Option.none
+        for index in 0..self.stats().indexes {
+            const item = self.entry(index)?
+            early item.table == tag.table && item.code == tag.code => Option.none
+        }
+        const start = self.tables[Meta.slots.raw()]
+        let out = self.push(columns)
+        const total = out.tables[Meta.indexes.raw()].as<usize>()
+        const pack: [u64; 5] = [tag.table.as<u64>(), tag.code.as<u64>(), order.pick(unique, 1, 0), start, columns.len().as<u64>()]
+        out.marks = key.store(&out.marks, total * Meta.slots.raw(), &pack)
+        out.tables[Meta.indexes.raw()] = (total + 1).as<u64>()
+        Option.some(out)
+    }
+    pub fn link(self: Self, spec: Edge, columns: &[usize]) -> Option<Schema> {
+        early spec.code == 0 => Option.none
+        for index in 0..self.stats().links {
+            early self.edge(index)?.code == spec.code => Option.none
+        }
+        const from = self.base(spec.source)?
+        const into = self.base(spec.target)?
+        const keys = self.tables[into + Meta.slots.raw()].as<usize>()
+        early keys == 0 || columns.len() != keys || repeat(columns, self.tables[from + Meta.indexes.raw()].as<usize>()) => Option.none
+        for index in 0..keys {
+            const left = self.column(spec.source, columns[index])?
+            const right = self.column(spec.target, self.key(spec.target, index)?)?
+            early !match(left, right) => Option.none
+        }
+        const start = self.tables[Meta.slots.raw()]
+        let out = self.push(columns)
+        const total = out.tables[Meta.links.raw()].as<usize>()
+        const pack: [u64; 5] = [spec.code.as<u64>(), spec.source.as<u64>(), spec.target.as<u64>(), start, columns.len().as<u64>()]
+        out.links = key.store(&out.links, total * Meta.slots.raw(), &pack)
+        out.tables[Meta.links.raw()] = (total + 1).as<u64>()
+        Option.some(out)
+    }
+    pub fn valid(self: &Self) -> bool {
+        const step = Meta.wide.raw()
+        const total = self.tables[Meta.tables.raw()].as<usize>()
+        early total == 0 => false
+        for index in 0..total {
+            const at = step + index * step
+            early self.tables[at + Meta.indexes.raw()] == 0 || self.tables[at + Meta.slots.raw()] == 0 => false
+        }
+        true
+    }
+    pub fn has(self: &Self, table: u16) -> bool {
+        switch self.base(table) {
+            Option.none => false
+            Option.some(at) => at > 0
+        }
+    }
+    pub fn count(self: &Self, table: u16) -> usize {
+        self.meta(table, Meta.indexes.raw())
+    }
+    pub fn keys(self: &Self, table: u16) -> usize {
+        self.meta(table, Meta.slots.raw())
+    }
+    fn meta(self: &Self, table: u16, lane: usize) -> usize {
+        switch self.base(table) {
+            Option.none => 0
+            Option.some(at) => self.tables[at + lane].as<usize>()
+        }
+    }
+    pub fn column(self: &Self, table: u16, slot: usize) -> Option<field.Field> {
+        const step = Meta.wide.raw()
+        for index in 0..self.tables[Meta.fields.raw()].as<usize>() {
+            const at = index * step
+            const good = self.specs[at].as<u16>() == table && self.specs[at + Meta.names.raw()].as<usize>() == slot
+            early good => Option.some(field.Field { kind: self.specs[at + Meta.fields.raw()].as<u8>(), optional: self.specs[at + Meta.indexes.raw()] != 0, width: self.specs[at + Meta.links.raw()].as<usize>(), slot })
+        }
+        Option.none
+    }
+    pub fn key(self: &Self, table: u16, spot: usize) -> Option<usize> {
+        const at = self.base(table)?
+        early spot >= self.tables[at + Meta.slots.raw()].as<usize>() => Option.none
+        Option.some(self.slots[self.tables[at + Meta.links.raw()].as<usize>() + spot].as<usize>())
+    }
+    pub fn pinned(self: &Self, table: u16, slot: usize) -> bool {
+        for index in 0..self.keys(table) {
+            const column = switch self.key(table, index) {
+                Option.none => tuple.limit
+                Option.some(spot) => spot
+            }
+            early column == slot => true
+        }
+        false
+    }
+    pub fn stats(self: &Self) -> Count {
+        Count { tables: self.tables[Meta.tables.raw()].as<usize>(), indexes: self.tables[Meta.indexes.raw()].as<usize>(), links: self.tables[Meta.links.raw()].as<usize>() }
+    }
+    pub fn entry(self: &Self, spot: usize) -> Option<Index> {
+        early spot >= self.stats().indexes => Option.none
+        const at = spot * Meta.slots.raw()
+        Option.some(Index { table: self.marks[at].as<u16>(), code: self.marks[at + Meta.names.raw()].as<u16>(), unique: self.marks[at + Meta.fields.raw()] != 0, start: self.marks[at + Meta.indexes.raw()].as<usize>(), count: self.marks[at + Meta.links.raw()].as<usize>() })
+    }
+    pub fn find(self: &Self, tag: key.Tag) -> Option<Index> {
+        for index in 0..self.stats().indexes {
+            const item = self.entry(index)?
+            early item.table == tag.table && item.code == tag.code => Option.some(item)
+        }
+        Option.none
+    }
+    pub fn edge(self: &Self, spot: usize) -> Option<Link> {
+        early spot >= self.stats().links => Option.none
+        const at = spot * Meta.slots.raw()
+        Option.some(Link { code: self.links[at].as<u16>(), source: self.links[at + Meta.names.raw()].as<u16>(), target: self.links[at + Meta.fields.raw()].as<u16>(), start: self.links[at + Meta.indexes.raw()].as<usize>(), count: self.links[at + Meta.links.raw()].as<usize>() })
+    }
+    pub fn route(self: &Self, code: u16) -> Option<Link> {
+        for index in 0..self.stats().links {
+            const item = self.edge(index)?
+            early item.code == code => Option.some(item)
+        }
+        Option.none
+    }
+    pub fn slot(self: &Self, offset: usize) -> usize {
+        self.slots[offset].as<usize>()
+    }
+}

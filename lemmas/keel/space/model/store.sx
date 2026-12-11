@@ -1,0 +1,310 @@
+import keel.root.command.stamp
+import keel.root.engine.kernel
+import keel.root.journal.segment
+import keel.root.view.snapshot
+import keel.space.epoch
+import keel.space.model.{field, index, key, link, query, record, schema, tuple}
+import keel.tree.order
+
+pub struct Call {
+    pub table: u16
+    pub mark: stamp.Stamp
+}
+
+Call : Copy {}
+
+pub struct Receipt {
+    pub status: u8
+    pub lsn: u64
+    pub count: usize
+}
+
+Receipt : Copy {}
+
+struct Draft {
+    table: u16
+    primary: List<u8>
+    body: List<u8>
+    old: List<u8>
+    item: record.Record
+    prior: record.Record
+}
+
+struct Change {
+    status: u8
+    flags: u8
+    primary: List<u8>
+    prior: List<u8>
+    fresh: List<u8>
+}
+
+struct Hop {
+    status: u8
+    flags: u8
+    owner: link.Owner
+    prior: List<u8>
+    out: link.Out
+}
+
+enum Bit: u8 {
+    drop = 1
+    add = 2
+    unique = 4
+}
+
+Bit : Copy {}
+
+pub fn call(table: u16, mark: stamp.Stamp) -> Call {
+    Call { table, mark }
+}
+
+fn reject(status: u8) -> Receipt {
+    Receipt { status, lsn: 0, count: 0 }
+}
+
+fn translate(code: u8) -> u8 {
+    early code == segment.Status.conflict.raw() => field.Status.conflict.raw()
+    early code == segment.Status.bound.raw() => field.Status.bound.raw()
+    field.Status.fault.raw()
+}
+
+fn same(left: &link.Out, right: &link.Out) -> bool {
+    early left.state != right.state => false
+    early left.state == link.State.empty.raw() => true
+    order.rank(&left.edge, &right.edge) == 0
+}
+
+fn flags(drop: bool, add: bool, unique: bool) -> u8 {
+    const first = order.pick(drop, Bit.drop.raw().as<u64>(), 0)
+    const second = order.pick(add, Bit.add.raw().as<u64>(), 0)
+    const third = order.pick(unique, Bit.unique.raw().as<u64>(), 0)
+    (first | second | third).as<u8>()
+}
+
+fn empty(status: u8) -> Change {
+    Change { status, flags: 0, primary: field.empty(), prior: field.empty(), fresh: field.empty() }
+}
+
+fn idle(status: u8) -> Hop {
+    const owner = link.Owner { table: 0, primary: field.empty(), row: field.empty() }
+    const out = link.Out { state: link.State.empty.raw(), target: 0, row: field.empty(), edge: field.empty() }
+    Hop { status, flags: 0, owner, prior: field.empty(), out }
+}
+
+fn blank() -> link.Out {
+    link.Out { state: link.State.empty.raw(), target: 0, row: field.empty(), edge: field.empty() }
+}
+
+fn clone(row: &record.Record) -> Option<record.Record> {
+    let out = record.open()
+    for spot in 0..row.size() {
+        const value = row.at(spot)?
+        out = out.push(value)?
+    }
+    Option.some(out)
+}
+
+fn seed(fresh: bool, row: &record.Record) -> Option<record.Record> {
+    early fresh => Option.some(record.open())
+    clone(row)
+}
+
+fn make(table: u16, fresh: bool, row: &record.Record, model: &schema.Schema) -> Option<Draft> {
+    const primary = row.key(model, table)?
+    const body = row.pack(model, table)?
+    const item = clone(row)?
+    const prior = seed(fresh, row)?
+    Option.some(Draft { table, primary, body, old: field.empty(), item, prior })
+}
+
+fn probe(unique: bool, raw: &[u8], snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
+    early !unique => field.Status.none.raw()
+    index.probe(raw, snap, &var engine.store)
+}
+
+fn drop(flag: bool, plan: index.Plan, raw: &[u8]) -> index.Plan {
+    early !flag => plan
+    plan.drop(raw)
+}
+
+Change : Self {
+    fn apply(self: &Self, start: index.Plan, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        early !start.good() => start
+        early self.status != field.Status.none.raw() => index.fail(self.status)
+        let plan = drop((self.flags & Bit.drop.raw()) != 0, start, &self.prior)
+        early (self.flags & Bit.add.raw()) == 0 => plan
+        const unique = (self.flags & Bit.unique.raw()) != 0
+        const hit = probe(unique, &self.fresh, snap, engine)
+        early hit != field.Status.none.raw() => index.fail(hit)
+        const item = schema.Index { table: 0, code: 0, unique, start: 0, count: 0 }
+        plan.attach(item, &self.fresh, &self.primary)
+    }
+}
+
+Hop : Self {
+    fn wire(self: &Self, start: index.Plan, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        early !start.good() => start
+        early self.status != field.Status.none.raw() => index.fail(self.status)
+        const plan = drop((self.flags & Bit.drop.raw()) != 0, start, &self.prior)
+        early (self.flags & Bit.add.raw()) == 0 => plan
+        const guard = self.out.verify(&self.owner, snap, &var engine.store)
+        guard.apply(plan, &self.out, &self.owner.primary)
+    }
+}
+
+Draft : Self {
+    fn owner(self: &Self) -> link.Owner {
+        link.Owner { table: self.table, primary: field.copy(&self.primary), row: key.row(self.table, &self.primary) }
+    }
+    fn pair(self: &Self, item: schema.Index, model: &schema.Schema) -> Change {
+        early item.table != self.table => empty(field.Status.none.raw())
+        early self.prior.size() == 0 => switch index.project(item, model, &self.item, &self.primary) {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(fresh) => Change { status: field.Status.none.raw(), flags: flags(false, true, item.unique), primary: field.copy(&self.primary), prior: field.empty(), fresh }
+        }
+        switch index.project(item, model, &self.prior, &self.primary) {
+            Option.none => empty(field.Status.corrupt.raw())
+            Option.some(prior) => self.compare(item, model, prior)
+        }
+    }
+    fn compare(self: &Self, item: schema.Index, model: &schema.Schema, prior: List<u8>) -> Change {
+        early self.item.size() == 0 => Change { status: field.Status.none.raw(), flags: flags(true, false, item.unique), primary: field.copy(&self.primary), prior, fresh: field.empty() }
+        switch index.project(item, model, &self.item, &self.primary) {
+            Option.none => empty(field.Status.fault.raw())
+            Option.some(fresh) => {
+                early order.rank(&prior, &fresh) == 0 => empty(field.Status.none.raw())
+                Change { status: field.Status.none.raw(), flags: flags(true, true, item.unique), primary: field.copy(&self.primary), prior, fresh }
+            }
+        }
+    }
+    fn fresh(self: &Self, edge: schema.Link, model: &schema.Schema) -> Hop {
+        const out = link.extract(edge, model, &self.item, &self.primary)
+        early out.state == link.State.fault.raw() => idle(field.Status.blank.raw())
+        Hop { status: field.Status.none.raw(), flags: flags(false, out.state == link.State.active.raw(), false), owner: self.owner(), prior: field.empty(), out }
+    }
+    fn route(self: &Self, edge: schema.Link, model: &schema.Schema) -> Hop {
+        early edge.source != self.table => idle(field.Status.none.raw())
+        early self.prior.size() == 0 => self.fresh(edge, model)
+        const old = link.extract(edge, model, &self.prior, &self.primary)
+        early self.item.size() == 0 => Hop { status: field.Status.none.raw(), flags: flags(old.state == link.State.active.raw(), false, false), owner: self.owner(), prior: field.copy(&old.edge), out: blank() }
+        const next = link.extract(edge, model, &self.item, &self.primary)
+        early next.state == link.State.fault.raw() => idle(field.Status.blank.raw())
+        early same(&old, &next) => idle(field.Status.none.raw())
+        Hop { status: field.Status.none.raw(), flags: flags(old.state == link.State.active.raw(), next.state == link.State.active.raw(), false), owner: self.owner(), prior: field.copy(&old.edge), out: next }
+    }
+    fn base(self: &Self) -> index.Plan {
+        const target = key.row(self.table, &self.primary)
+        early self.prior.size() == 0 => index.ready().miss(&target).put(&target, &self.body)
+        early self.item.size() > 0 => index.ready().equal(&target, &self.old).put(&target, &self.body)
+        index.ready().equal(&target, &self.old).drop(&target)
+    }
+    fn copy(self: &Self) -> record.Record {
+        switch clone(&self.item) {
+            Option.none => record.open()
+            Option.some(out) => out
+        }
+    }
+    fn create(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        const target = key.row(self.table, &self.primary)
+        const got = engine.read(snap, &target)
+        early got.tone == order.Tone.pass.raw() => index.fail(field.Status.taken.raw())
+        early got.tone != order.Tone.miss.raw() => index.fail(field.Status.fault.raw())
+        self.fold(model, snap, engine)
+    }
+    fn finish(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        early self.prior.size() == 0 && self.item.size() > 0 => self.create(model, snap, engine)
+        const target = key.row(self.table, &self.primary)
+        const got = engine.read(snap, &target)
+        early got.tone == order.Tone.miss.raw() => index.fail(field.Status.miss.raw())
+        early got.tone != order.Tone.pass.raw() => index.fail(field.Status.fault.raw())
+        switch record.unpack(model, self.table, got.slice()) {
+            Option.none => index.fail(field.Status.corrupt.raw())
+            Option.some(prior) => {
+                const live = Draft { table: self.table, primary: field.copy(&self.primary), body: field.copy(&self.body), old: field.copy(got.slice()), item: self.copy(), prior }
+                live.mutate(model, snap, engine)
+            }
+        }
+    }
+    fn mutate(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        early self.item.size() > 0 => self.fold(model, snap, engine)
+        const lock = self.owner().blocked(snap, &var engine.store)
+        early lock != field.Status.none.raw() => index.fail(lock)
+        self.fold(model, snap, engine)
+    }
+    fn fold(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> index.Plan {
+        let plan = self.base()
+        for spot in 0..model.stats().indexes {
+            early !plan.good() => break
+            const change = switch model.entry(spot) {
+                Option.none => empty(field.Status.fault.raw())
+                Option.some(item) => self.pair(item, model)
+            }
+            plan = change.apply(plan, snap, engine)
+        }
+        for spot in 0..model.stats().links {
+            early !plan.good() => break
+            const hop = switch model.edge(spot) {
+                Option.none => idle(field.Status.fault.raw())
+                Option.some(edge) => self.route(edge, model)
+            }
+            plan = hop.wire(plan, snap, engine)
+        }
+        plan
+    }
+    fn stage(self: &Self, model: &schema.Schema, engine: &var kernel.Engine) -> index.Plan {
+        switch engine.snapshot() {
+            Option.none => index.fail(field.Status.fault.raw())
+            Option.some(opened) => {
+                let snap = opened
+                const out = self.finish(model, &snap, engine)
+                const closed = engine.release(&var snap)
+                early closed != epoch.Status.none => index.fail(field.Status.fault.raw())
+                out
+            }
+        }
+    }
+}
+
+Call : Self {
+    fn commit(self: Self, plan: index.Plan, engine: &var kernel.Engine) -> Receipt {
+        early !plan.good() => reject(plan.status)
+        const report = engine.write(self.mark, &plan.batch)
+        early report.pass() && report.summary.applied == 1 => Receipt { status: field.Status.none.raw(), lsn: report.summary.tail, count: plan.batch.size() }
+        reject(translate(report.code(0)))
+    }
+    pub fn insert(self: Self, model: &schema.Schema, row: &record.Record, engine: &var kernel.Engine) -> Receipt {
+        const bad = row.check(model, self.table)
+        early bad != field.Status.none.raw() => reject(bad)
+        switch make(self.table, true, row, model) {
+            Option.none => reject(field.Status.shape.raw())
+            Option.some(draft) => self.commit(draft.stage(model, engine), engine)
+        }
+    }
+    pub fn update(self: Self, model: &schema.Schema, row: &record.Record, engine: &var kernel.Engine) -> Receipt {
+        const bad = row.check(model, self.table)
+        early bad != field.Status.none.raw() => reject(bad)
+        switch make(self.table, false, row, model) {
+            Option.none => reject(field.Status.shape.raw())
+            Option.some(draft) => self.commit(draft.stage(model, engine), engine)
+        }
+    }
+    pub fn patch(self: Self, model: &schema.Schema, diff: &record.Patch, engine: &var kernel.Engine) -> Receipt {
+        early !model.has(self.table) => reject(field.Status.shape.raw())
+        const found = query.lookup(self.table, 0).get(model, &diff.primary, engine)
+        early found.status != field.Status.none.raw() => reject(found.status)
+        early !found.found => reject(field.Status.miss.raw())
+        const merged = diff.apply(model, self.table, &found.record)
+        early merged.status != field.Status.none.raw() => reject(merged.status)
+        self.update(model, &merged.record, engine)
+    }
+    pub fn delete(self: Self, model: &schema.Schema, primary: &tuple.Tuple, engine: &var kernel.Engine) -> Receipt {
+        early !model.has(self.table) => reject(field.Status.shape.raw())
+        switch record.encode(model, self.table, primary) {
+            Option.none => reject(field.Status.kind.raw())
+            Option.some(bytes) => {
+                const draft = Draft { table: self.table, primary: bytes, body: field.empty(), old: field.empty(), item: record.open(), prior: record.open() }
+                self.commit(draft.stage(model, engine), engine)
+            }
+        }
+    }
+}
