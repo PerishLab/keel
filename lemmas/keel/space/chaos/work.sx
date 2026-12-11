@@ -1,0 +1,48 @@
+import keel.root.command.{entry, stamp}
+import keel.root.journal.batch
+import keel.space.chaos.{book, seed}
+import keel.tree.order
+
+pub struct Plan {
+    pub wide: bool
+    pub spill: bool
+}
+
+Plan : Copy {}
+
+Plan : Self {
+    fn push(self: Self, list: entry.Batch, dice: &var seed.Seed, ledger: &book.Book) -> Option<entry.Batch> {
+        const first = list.size() == 0
+        const mode = dice.pick(order.pick(first, 6, 4).as<usize>())
+        const target = dice.pick(ledger.slots)
+        const peer = (target + 1 + dice.pick(ledger.slots - 1)) % ledger.slots
+        const one = book.key(target)
+        const two = book.key(peer)
+        const raw = book.body(dice, self.spill && first, ledger.cap)
+        early mode == 0 => list.push(entry.Kind.put.raw(), &one, &raw)
+        early mode == 1 => list.erase(&one)
+        early mode == 2 => list.push(entry.Kind.derive.raw(), &one, &raw[..order.least(raw.len(), 24)])
+        early mode == 3 => list.push(entry.Kind.put.raw(), &one, &raw)?.push(entry.Kind.copy.raw(), &two, &one)
+        early mode == 4 && (!ledger.has(target) || dice.chance(1, 5)) => list.absent(&one)?.push(entry.Kind.put.raw(), &one, &raw)
+        early mode == 4 => list.push(entry.Kind.put.raw(), &one, &raw)
+        early ledger.has(target) => list.push(entry.Kind.equal.raw(), &one, ledger.slice(target))?.push(entry.Kind.put.raw(), &one, &raw)
+        list.push(entry.Kind.equal.raw(), &one, &raw)?.erase(&one)
+    }
+    pub fn frame(self: Self, dice: &var seed.Seed, ledger: &book.Book) -> Option<entry.Batch> {
+        const count = order.pick(self.wide, (16 + dice.pick(17)).as<u64>(), (1 + dice.pick(4)).as<u64>()).as<usize>()
+        let list = entry.open()
+        for index in 0..count {
+            early index > count => break
+            list = self.push(list, dice, ledger)?
+        }
+        Option.some(list)
+    }
+    pub fn single(self: Self, time: u64, dice: &var seed.Seed, ledger: &book.Book) -> Option<batch.Batch> {
+        const target = dice.pick(ledger.slots)
+        const one = book.key(target)
+        const raw = book.body(dice, self.spill, ledger.cap)
+        const list = entry.open().push(entry.Kind.put.raw(), &one, &raw)?
+        const mark = stamp.make(time + 1, stamp.zero, dice.mark())
+        batch.open().push(mark, &list)
+    }
+}

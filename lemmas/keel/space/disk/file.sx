@@ -1,0 +1,254 @@
+import fs
+import keel.{place, shape}
+import keel.tree.order
+
+pub const chunk: usize = 8192
+const blank: u8 = 0
+
+pub enum Status: u8 {
+    none = 0
+    shape = 1
+    align = 2
+    bound = 3
+    short = 4
+    busy = 5
+    denied = 6
+    full = 7
+    alien = 8
+    fault = 9
+    unknown = 10
+}
+
+Status : Copy {}
+
+pub struct Device {
+    pub form: shape.Shape
+    handle: fs.File
+}
+
+pub fn lift(error: Fault) -> Status {
+    switch error {
+        Fault.busy => Status.busy
+        Fault.denied => Status.denied
+        Fault.full => Status.full
+        Fault.alien => Status.alien
+        Fault.unknown => Status.unknown
+        Fault.end => Status.short
+        Fault.expired => Status.fault
+        Fault.fault => Status.fault
+    }
+}
+
+fn step(got: usize, want: usize) -> Status {
+    early got == 0 || got > want => Status.short
+    Status.none
+}
+
+pub fn attach(path: &[u8], form: shape.Shape, access: fs.Access) -> Result<Device, Status> {
+    early !shape.valid(form) => Result.err(Status.shape)
+    switch fs.open(path, access) {
+        Result.err(error) => Result.err(lift(error))
+        Result.ok(handle) => Result.ok(Device { form, handle })
+    }
+}
+
+pub fn create(path: &[u8], form: shape.Shape) -> Result<Device, Status> {
+    const device = attach(path, form, fs.Access.create)?
+    device.extend()
+}
+
+pub fn open(path: &[u8], form: shape.Shape, access: fs.Access) -> Result<Device, Status> {
+    const device = attach(path, form, access)?
+    device.verify()
+}
+
+struct Step {
+    status: Status
+    got: usize
+}
+
+Step : Copy {}
+
+Device : Self {
+    fn guard(self: &Self, at: usize, span: usize) -> Status {
+        switch shape.check(self.form, at, span) {
+            shape.Fault.none => Status.none
+            shape.Fault.align => Status.align
+            shape.Fault.bound => Status.bound
+            shape.Fault.reject => Status.fault
+        }
+    }
+    fn matches(self: &Self, other: shape.Shape) -> bool {
+        self.form.sector == other.sector && self.form.page == other.page && self.form.span == other.span
+    }
+    fn wipe(self: &Self, target: &var place.Place) {
+        early self.form.sector == 0
+        for slot in 0..target.mark.len() {
+            target.mark[slot] = blank
+        }
+    }
+    fn lift(self: &Self, source: &var place.Place, slot: usize) {
+        early source.mark[slot] == blank
+        const start = slot * self.form.sector
+        const stop = start + self.form.sector
+        (&var source.base[start..stop]).copy(&source.draft[start..stop])
+        source.mark[slot] = blank
+    }
+    fn commit(self: &Self, source: &var place.Place) {
+        for slot in 0..source.mark.len() {
+            self.lift(source, slot)
+        }
+    }
+    fn abort(self: Self, code: Status) -> Result<Device, Status> {
+        fs.close(self.handle)
+        Result.err(code)
+    }
+    fn finish(self: Self) -> Result<Device, Status> {
+        switch fs.sync(&self.handle) {
+            Result.err(error) => self.abort(lift(error))
+            Result.ok(done) => {
+                early done != 0 => self.abort(Status.fault)
+                Result.ok(self)
+            }
+        }
+    }
+    fn grow(self: Self, current: u64) -> Result<Device, Status> {
+        const need = self.form.span.as<u64>()
+        early current >= need => Result.ok(self)
+        switch fs.truncate(&self.handle, need) {
+            Result.err(error) => self.abort(lift(error))
+            Result.ok(zero) => {
+                early zero != 0 => self.abort(Status.fault)
+                self.finish()
+            }
+        }
+    }
+    fn extend(self: Self) -> Result<Device, Status> {
+        switch fs.size(&self.handle) {
+            Result.err(error) => self.abort(lift(error))
+            Result.ok(bytes) => self.grow(bytes)
+        }
+    }
+    fn verify(self: Self) -> Result<Device, Status> {
+        const need = self.form.span.as<u64>()
+        switch fs.size(&self.handle) {
+            Result.err(error) => self.abort(lift(error))
+            Result.ok(bytes) => {
+                early bytes < need => self.abort(Status.short)
+                Result.ok(self)
+            }
+        }
+    }
+    fn fetch(self: &Self, offset: u64, into: &var [u8]) -> Step {
+        switch fs.read(&self.handle, offset, into) {
+            Result.err(error) => Step { status: lift(error), got: 0 }
+            Result.ok(got) => Step { status: step(got, into.len()), got }
+        }
+    }
+    fn store(self: &Self, offset: u64, from: &[u8]) -> Step {
+        switch fs.write(&self.handle, offset, from) {
+            Result.err(error) => Step { status: lift(error), got: 0 }
+            Result.ok(got) => Step { status: step(got, from.len()), got }
+        }
+    }
+    pub fn read(self: &Self, at: usize, into: &var [u8]) -> Status {
+        const valid = self.guard(at, into.len())
+        early valid != Status.none => valid
+        let done: usize = 0
+        let status = Status.none
+        loop {
+            early status != Status.none || done >= into.len() => break
+            const take = order.least(into.len() - done, chunk)
+            const next = self.fetch((at + done).as<u64>(), &var into[done..done + take])
+            status = next.status
+            done += next.got
+        }
+        status
+    }
+    pub fn write(self: &Self, at: usize, from: &[u8]) -> Status {
+        const valid = self.guard(at, from.len())
+        early valid != Status.none => valid
+        let done: usize = 0
+        let status = Status.none
+        loop {
+            early status != Status.none || done >= from.len() => break
+            const take = order.least(from.len() - done, chunk)
+            const next = self.store((at + done).as<u64>(), &from[done..done + take])
+            status = next.status
+            done += next.got
+        }
+        status
+    }
+    pub fn load(self: &Self, page: u64, into: &var [u8]) -> Status {
+        early into.len() != self.form.page => Status.align
+        const limit = (self.form.span / self.form.page).as<u64>()
+        early page >= limit => Status.bound
+        self.read(page.as<usize>() * self.form.page, into)
+    }
+    pub fn save(self: &Self, page: u64, from: &[u8]) -> Status {
+        early from.len() != self.form.page => Status.align
+        const limit = (self.form.span / self.form.page).as<u64>()
+        early page >= limit => Status.bound
+        self.write(page.as<usize>() * self.form.page, from)
+    }
+    pub fn flush(self: &Self) -> Status {
+        switch fs.flush(&self.handle) {
+            Result.err(error) => lift(error)
+            Result.ok(done) => {
+                early done != 0 => Status.fault
+                Status.none
+            }
+        }
+    }
+    pub fn sync(self: &Self) -> Status {
+        switch fs.sync(&self.handle) {
+            Result.err(error) => lift(error)
+            Result.ok(done) => {
+                early done != 0 => Status.fault
+                Status.none
+            }
+        }
+    }
+    pub fn size(self: &Self) -> Result<u64, Status> {
+        switch fs.size(&self.handle) {
+            Result.err(error) => Result.err(lift(error))
+            Result.ok(bytes) => Result.ok(bytes)
+        }
+    }
+    pub fn pull(self: &Self, target: &var place.Place) -> Status {
+        early !self.matches(target.form) => Status.shape
+        const status = self.read(0, &var target.base)
+        early status != Status.none => status
+        self.wipe(target)
+        Status.none
+    }
+    pub fn mirror(self: &Self, source: &place.Place) -> Status {
+        early !self.matches(source.form) => Status.shape
+        const wrote = self.write(0, &source.base)
+        early wrote != Status.none => wrote
+        self.sync()
+    }
+    pub fn push(self: &Self, source: &var place.Place) -> Status {
+        early !self.matches(source.form) => Status.shape
+        for slot in 0..source.mark.len() {
+            early source.mark[slot] == blank => continue
+            const start = slot * self.form.sector
+            const stop = start + self.form.sector
+            const wrote = self.write(start, &source.draft[start..stop])
+            early wrote != Status.none => wrote
+        }
+        const flushed = self.sync()
+        early flushed != Status.none => flushed
+        self.commit(source)
+        Status.none
+    }
+    pub fn close(self: Self) -> Status {
+        switch fs.close(self.handle) {
+            Result.err(error) => lift(error)
+            Result.ok(done) => {
+                early done != 0 => Status.fault
+                Status.none
+            }
+        }
+    }
+}

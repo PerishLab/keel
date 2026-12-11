@@ -1,0 +1,189 @@
+import fs
+import keel.{place, shape}
+import keel.space.disk.file
+
+const slash: u8 = 47
+const back: u8 = 92
+const limit: usize = 4095
+const blank: u8 = 0
+
+pub struct Spec {
+    pub data: shape.Shape
+    pub log: shape.Shape
+}
+
+Spec : Copy {}
+
+pub struct Store {
+    lock: fs.Lock
+    pub data: file.Device
+    pub log: file.Device
+}
+
+fn ends(folder: &[u8]) -> bool {
+    const tail = folder[folder.len() - 1]
+    tail == slash || tail == back
+}
+
+fn pad(folder: &[u8]) -> usize {
+    early ends(folder) => 0
+    1
+}
+
+fn join(folder: &[u8], leaf: &[u8]) -> Option<List<u8>> {
+    early folder.len() == 0 || leaf.len() == 0 => Option.none
+    const gap = pad(folder)
+    const total = folder.len() + gap + leaf.len()
+    early total > limit => Option.none
+    let out = List.filled(total, blank)
+    early out.len() != total => Option.none
+    (&var out[..folder.len()]).copy(folder)
+    const start = folder.len() + gap
+    for index in folder.len()..start {
+        out[index] = slash
+    }
+    (&var out[start..total]).copy(leaf)
+    Option.some(out)
+}
+
+fn build(folder: &[u8], text: Text) -> Result<List<u8>, file.Status> {
+    let raw = List.filled(64, blank)
+    const used = text.write(&var raw, 0)
+    switch join(folder, &raw[..used]) {
+        Option.none => Result.err(file.Status.bound)
+        Option.some(path) => Result.ok(path)
+    }
+}
+
+fn first(left: file.Status, right: file.Status) -> file.Status {
+    early left != file.Status.none => left
+    right
+}
+
+fn settle(folder: fs.Directory) -> file.Status {
+    const flushed = switch fs.persist(&folder) {
+        Result.ok(done) => {
+            early done != 0 => file.Status.fault
+            file.Status.none
+        }
+        Result.err(error) => {
+            early error == Fault.alien => file.Status.none
+            file.lift(error)
+        }
+    }
+    const closed = switch fs.shut(folder) {
+        Result.ok(done) => {
+            early done != 0 => file.Status.fault
+            file.Status.none
+        }
+        Result.err(error) => file.lift(error)
+    }
+    first(flushed, closed)
+}
+
+pub fn persist(folder: &[u8]) -> file.Status {
+    switch fs.directory(folder) {
+        Result.err(error) => {
+            early error == Fault.alien => file.Status.none
+            file.lift(error)
+        }
+        Result.ok(handle) => settle(handle)
+    }
+}
+
+fn claim(folder: &[u8]) -> Result<fs.Lock, file.Status> {
+    const path = build(folder, "estate.lock")?
+    switch fs.lock(&path, fs.Lease.exclusive) {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(lease) => Result.ok(lease)
+    }
+}
+
+fn release(lease: fs.Lock, code: file.Status) -> Result<Store, file.Status> {
+    fs.release(lease)
+    Result.err(code)
+}
+
+fn unwind(lease: fs.Lock, data: file.Device, code: file.Status) -> Result<Store, file.Status> {
+    data.close()
+    release(lease, code)
+}
+
+fn abort(store: Store, code: file.Status) -> Result<Store, file.Status> {
+    store.close()
+    Result.err(code)
+}
+
+fn valid(spec: Spec) -> bool {
+    shape.valid(spec.data) && shape.valid(spec.log)
+}
+
+fn finish(folder: &[u8], lease: fs.Lock, data: file.Device, log: file.Device) -> Result<Store, file.Status> {
+    const store = Store { lock: lease, data, log }
+    const saved = persist(folder)
+    early saved != file.Status.none => abort(store, saved)
+    Result.ok(store)
+}
+
+pub fn mount(folder: &[u8], spec: Spec) -> Result<Store, file.Status> {
+    early !valid(spec) => Result.err(file.Status.shape)
+    const front = build(folder, "data.keel")?
+    const back = build(folder, "log.keel")?
+    const lease = claim(folder)?
+    switch file.create(&front, spec.data) {
+        Result.err(code) => release(lease, code)
+        Result.ok(data) => switch file.create(&back, spec.log) {
+            Result.err(code) => unwind(lease, data, code)
+            Result.ok(log) => finish(folder, lease, data, log)
+        }
+    }
+}
+
+pub fn open(folder: &[u8], spec: Spec) -> Result<Store, file.Status> {
+    early !valid(spec) => Result.err(file.Status.shape)
+    const front = build(folder, "data.keel")?
+    const back = build(folder, "log.keel")?
+    const lease = claim(folder)?
+    switch file.open(&front, spec.data, fs.Access.write) {
+        Result.err(code) => release(lease, code)
+        Result.ok(data) => switch file.open(&back, spec.log, fs.Access.write) {
+            Result.err(code) => unwind(lease, data, code)
+            Result.ok(log) => Result.ok(Store { lock: lease, data, log })
+        }
+    }
+}
+
+Store : Self {
+    pub fn sync(self: &Self) -> file.Status {
+        const one = self.data.sync()
+        early one != file.Status.none => one
+        self.log.sync()
+    }
+    pub fn pull(self: &Self, data: &var place.Place, log: &var place.Place) -> file.Status {
+        const one = self.data.pull(data)
+        early one != file.Status.none => one
+        self.log.pull(log)
+    }
+    pub fn push(self: &Self, data: &var place.Place, log: &var place.Place) -> file.Status {
+        const one = self.data.push(data)
+        early one != file.Status.none => one
+        self.log.push(log)
+    }
+    pub fn mirror(self: &Self, data: &place.Place, log: &place.Place) -> file.Status {
+        const one = self.data.mirror(data)
+        early one != file.Status.none => one
+        self.log.mirror(log)
+    }
+    pub fn close(self: Self) -> file.Status {
+        const one = self.data.close()
+        const two = self.log.close()
+        const three = switch fs.release(self.lock) {
+            Result.err(error) => file.lift(error)
+            Result.ok(done) => {
+                early done != 0 => file.Status.fault
+                file.Status.none
+            }
+        }
+        first(first(one, two), three)
+    }
+}

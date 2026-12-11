@@ -1,0 +1,68 @@
+const twist: u64 = 0x9e3779b97f4a7c15
+const first: u64 = 0xbf58476d1ce4e5b9
+const second: u64 = 0x94d049bb133111eb
+const zero: [u8; 32] = [0; 32]
+
+pub struct Seed {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+}
+
+Seed : Copy {}
+
+fn mix(state: &var u64) -> u64 {
+    *state = *state + twist
+    let word = *state
+    word = (word ^ (word >> 30)) * first
+    word = (word ^ (word >> 27)) * second
+    word ^ (word >> 31)
+}
+
+fn spin(word: u64, shift: u64) -> u64 {
+    (word << shift) | (word >> (64 - shift))
+}
+
+pub fn open(base: u64) -> Seed {
+    let state = base ^ twist
+    const a = mix(&var state)
+    const b = mix(&var state)
+    const c = mix(&var state)
+    const d = mix(&var state)
+    Seed { a, b, c, d }
+}
+
+Seed : Self {
+    pub fn next(self: &var Self) -> u64 {
+        const result = spin(self.b * 5, 7) * 9
+        const moved = self.b << 17
+        self.c = self.c ^ self.a
+        self.d = self.d ^ self.b
+        self.b = self.b ^ self.c
+        self.a = self.a ^ self.d
+        self.c = self.c ^ moved
+        self.d = spin(self.d, 45)
+        result
+    }
+    pub fn pick(self: &var Self, bound: usize) -> usize {
+        early bound == 0 => 0
+        (self.next() % bound.as<u64>()).as<usize>()
+    }
+    pub fn chance(self: &var Self, part: usize, total: usize) -> bool {
+        early total == 0 => false
+        self.pick(total) < part
+    }
+    pub fn fill(self: &var Self, into: &var [u8]) {
+        for index in 0..into.len() {
+            into[index] = (self.next() % 251).as<u8>()
+        }
+    }
+    pub fn mark(self: &var Self) -> [u8; 32] {
+        let out: [u8; 32] = zero
+        for index in 0..32 {
+            out[index] = (self.next() % 251).as<u8>()
+        }
+        out
+    }
+}

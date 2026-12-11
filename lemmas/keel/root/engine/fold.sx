@@ -182,8 +182,11 @@ Fold : Self {
         status
     }
     fn stage(self: &Self, first: bool, next: meta.Meta, store: &var writer.Store) -> meta.Status {
-        early first => free.open(next).stage(&var store.disk, &var store.ring, &self.peer)
-        free.open(next).stage(&var store.disk, &var store.ring, &self.map)
+        early self.map.len() == 0 && first => meta.Status.fault
+        switch bank.image(bank.pair, next, store) {
+            Option.none => meta.Status.corrupt
+            Option.some(packed) => free.open(next).stage(&var store.disk, &var store.ring, &packed)
+        }
     }
     pub fn barrier(self: &var Self, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
         early self.phase != Phase.armed.raw() && self.phase != Phase.ready.raw() => meta.Status.order

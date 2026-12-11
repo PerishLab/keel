@@ -1,0 +1,215 @@
+import keel.{place, seal, shape}
+import keel.root.engine.{bank, kernel}
+import keel.root.journal.writer
+import keel.root.meta
+import keel.space.{epoch, map}
+import keel.tree.{branch, frame, leaf, order}
+
+const blank: u8 = 0
+const zero: u64 = 0
+const depth: usize = 64
+const lanes: usize = 8
+
+enum Lane: usize {
+    top = 0
+    want = 1
+    pages = 2
+    leaves = 3
+    spills = 4
+    sample = 5
+    floor = 6
+    limit = 7
+}
+
+Lane : Copy {}
+
+pub struct Report {
+    pub code: u8
+    pub pages: u64
+    pub leaves: u64
+    pub spills: u64
+    pub pending: u64
+    pub sample: u64
+}
+
+Report : Copy {}
+
+struct Walk {
+    marks: List<u8>
+    stack: List<u64>
+    child: List<u64>
+    body: List<u8>
+    state: List<u64>
+}
+
+pub fn empty(code: u8) -> Report {
+    Report { code, pages: 0, leaves: 0, spills: 0, pending: 0, sample: meta.none }
+}
+
+fn open(width: usize, capacity: u64, floor: u64) -> Walk {
+    let state = List.filled(lanes, zero)
+    state[Lane.want.raw()] = meta.none
+    state[Lane.sample.raw()] = meta.none
+    state[Lane.floor.raw()] = floor
+    state[Lane.limit.raw()] = capacity
+    Walk {
+        marks: List.filled(capacity.as<usize>(), blank),
+        stack: List.filled(depth, zero),
+        child: List.filled(depth, zero),
+        body: List.filled(order.cap(width), blank),
+        state,
+    }
+}
+
+fn guard(fail: u8, flag: bool, code: u8) -> u8 {
+    early fail != 0 => fail
+    early flag => code
+    0
+}
+
+Walk : Self {
+    fn mark(self: &var Self, pages: &epoch.Epoch, key: u64) -> u8 {
+        const floor = self.state[Lane.floor.raw()]
+        const limit = self.state[Lane.limit.raw()]
+        early key < floor || key >= limit => 34
+        early self.marks[key.as<usize>()] != 0 => 35
+        early pages.holds(key) != map.Fault.none => 36
+        self.marks[key.as<usize>()] = 1
+        self.state[Lane.pages.raw()] += 1
+        0
+    }
+    fn note(self: &var Self, pages: &epoch.Epoch, key: u64, step: u64) -> u8 {
+        early step > 0 => 0
+        self.mark(pages, key)
+    }
+    fn spill(self: &var Self, head: u64, total: u64, store: &var writer.Store) -> u8 {
+        const width = store.disk.form.page
+        let hold = List.filled(order.cap(width), blank)
+        const room = order.room(width).as<u64>()
+        let page = head
+        let left = total
+        let hop: usize = 0
+        let fail: u8 = 0
+        loop {
+            early fail != 0 || page == meta.none => break
+            fail = guard(fail, hop >= order.Desk.hop.raw(), 37)
+            early fail != 0 => break
+            fail = self.mark(&store.pages, page)
+            early fail != 0 => break
+            const view = frame.load(&var store.ring, &var store.disk, page, &var hold)
+            fail = guard(fail, view.tone != order.Tone.pass.raw() || view.role != frame.spill(), 38)
+            early fail != 0 => break
+            const size = seal.read(&hold, 8, 4)
+            const pad = seal.read(&hold, 12, 4)
+            const wrong = size == 0 || size > room || size > left
+            const fit = size + 16 != view.used || pad != 0
+            fail = guard(fail, wrong || fit, 39)
+            early fail != 0 => break
+            self.state[Lane.spills.raw()] += 1
+            self.state[Lane.sample.raw()] = page
+            left = left - size
+            page = seal.read(&hold, 0, 8)
+            hop += 1
+        }
+        early fail != 0 => fail
+        early left != 0 => 40
+        0
+    }
+    fn plain(self: &var Self, page: u64, store: &var writer.Store) -> u8 {
+        early leaf.check(&self.body) != order.Tone.pass.raw() => 41
+        const top = self.state[Lane.top.raw()]
+        const want = self.state[Lane.want.raw()]
+        self.state[Lane.want.raw()] = order.pick(want == meta.none, top, want)
+        early self.state[Lane.want.raw()] != top => 42
+        self.state[Lane.leaves.raw()] += 1
+        const pick = self.state[Lane.sample.raw()]
+        self.state[Lane.sample.raw()] = order.pick(pick == meta.none, page, pick)
+        const count = order.count(&self.body)
+        for index in 0..count {
+            const spot = leaf.Spot { index }
+            early spot.mode(&self.body) != 1 => continue
+            const bad = self.spill(spot.head(&self.body), spot.total(&self.body), store)
+            early bad != 0 => bad
+        }
+        0
+    }
+    fn inner(self: &var Self, step: u64) -> u8 {
+        early branch.check(&self.body) != order.Tone.pass.raw() => 43
+        const count = order.count(&self.body).as<u64>()
+        early step > count => 1
+        const top = self.state[Lane.top.raw()].as<usize>()
+        early top + 1 >= depth => 44
+        const next = branch.Spot { index: step.as<usize>() }.child(&self.body)
+        self.child[top] = step + 1
+        self.state[Lane.top.raw()] = (top + 1).as<u64>()
+        self.stack[top + 1] = next
+        self.child[top + 1] = 0
+        0
+    }
+    fn visit(self: &var Self, store: &var writer.Store) -> u8 {
+        const top = self.state[Lane.top.raw()].as<usize>()
+        const page = self.stack[top]
+        const step = self.child[top]
+        const view = frame.load(&var store.ring, &var store.disk, page, &var self.body)
+        early view.tone != order.Tone.pass.raw() || view.used != self.body.len().as<u64>() => 38
+        const seen = self.note(&store.pages, page, step)
+        early seen != 0 => seen
+        early view.role == frame.leaf() => self.plain(page, store)
+        early view.role != frame.branch() => 43
+        self.inner(step)
+    }
+    fn pop(self: &var Self) -> bool {
+        const top = self.state[Lane.top.raw()]
+        early top == 0 => false
+        self.state[Lane.top.raw()] = top - 1
+        true
+    }
+    fn climb(self: &var Self, root: u64, store: &var writer.Store) -> u8 {
+        early root == meta.none => 0
+        self.stack[0] = root
+        self.child[0] = 0
+        self.state[Lane.top.raw()] = 0
+        let fail: u8 = 0
+        let live = true
+        loop {
+            early fail != 0 || !live => break
+            const top = self.state[Lane.top.raw()]
+            const move = self.visit(store)
+            const pushed = self.state[Lane.top.raw()] > top
+            early move == 0 && pushed => continue
+            fail = guard(fail, move != 0 && move != 1, move)
+            early fail != 0 => break
+            live = self.pop()
+        }
+        fail
+    }
+}
+
+pub fn tree(strict: bool, engine: &var kernel.Engine) -> Report {
+    early engine.store.ring.pinned() != 0 => empty(30)
+    early !engine.store.pages.valid() => empty(31)
+    const tally = engine.store.pages.tally()
+    const total = tally.allocated + tally.free + tally.reserved
+    early tally.reserved != meta.slots || total != tally.capacity => empty(32)
+    const banks = engine.check().span * bank.pair
+    for step in 0..banks {
+        early engine.store.pages.holds(meta.slots + step) != map.Fault.none => empty(33)
+    }
+    const root = engine.water().root
+    const pending = engine.store.pages.pending().as<u64>()
+    let walk = open(engine.store.disk.form.page, tally.capacity, meta.slots + banks)
+    const walked = walk.climb(root, &var engine.store)
+    early walked != 0 => empty(walked)
+    const reach = walk.state[Lane.pages.raw()]
+    early banks + reach + pending != tally.allocated => empty(45)
+    early strict && pending != 0 => empty(46)
+    early engine.store.ring.pinned() != 0 => empty(47)
+    Report {
+        code: 0,
+        pages: reach,
+        leaves: walk.state[Lane.leaves.raw()],
+        spills: walk.state[Lane.spills.raw()],
+        pending,
+        sample: walk.state[Lane.sample.raw()],
+    }
+}

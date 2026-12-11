@@ -1,0 +1,137 @@
+import keel.{place, shape}
+import keel.root.engine.kernel
+import keel.root.journal.{segment, writer}
+import keel.root.meta
+import keel.root.view.{cursor, snapshot}
+import keel.space.epoch
+import keel.tree.order
+
+const blank: u8 = 0
+const flip: u8 = 0x40
+const shift: usize = 96
+
+struct Probe {
+    page: u64
+    tail: u64
+    plan: kernel.Plan
+}
+
+Probe : Copy {}
+
+fn copy(span: usize, source: &place.Place) -> Option<place.Place> {
+    early source.base.len() != span || source.form.sector == 0 => Option.none
+    let base = List.filled(span, blank)
+    (&var base).copy(&source.base)
+    Option.some(place.Place {
+        form: source.form,
+        base,
+        draft: List.filled(span, blank),
+        mark: List.filled(span / source.form.sector, blank),
+        ftl: place.Ftl { wait: 0, kind: 0, at: 0, extra: 0 },
+    })
+}
+
+Probe : Self {
+    fn walk(self: Self, scan: &var cursor.Cursor, store: &var writer.Store) -> bool {
+        early self.page == 0 && self.tail == 0 && store.disk.form.span == 0 => false
+        let tone = scan.first(&var store.ring, &var store.disk)
+        loop {
+            early tone != order.Tone.pass.raw() => break
+            tone = scan.next(&var store.ring, &var store.disk)
+        }
+        tone == order.Tone.miss.raw()
+    }
+    fn scan(self: Self, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> bool {
+        switch cursor.full(snap) {
+            Option.none => false
+            Option.some(built) => {
+                let cursor = built
+                self.walk(&var cursor, &var engine.store)
+            }
+        }
+    }
+    fn sweep(self: Self, engine: &var kernel.Engine) -> bool {
+        switch engine.snapshot() {
+            Option.none => false
+            Option.some(held) => {
+                let snap = held
+                const clean = self.scan(&snap, engine)
+                const closed = engine.release(&var snap)
+                clean && closed == epoch.Status.none
+            }
+        }
+    }
+    fn reject(self: Self, disk: place.Place, log: place.Place) -> bool {
+        let boot = kernel.empty()
+        switch self.plan.open(&var boot, disk, log) {
+            Option.none => boot.status != segment.Status.none.raw()
+            Option.some(built) => {
+                let live = built
+                !self.sweep(&var live)
+            }
+        }
+    }
+    fn refuse(self: Self, disk: place.Place, log: place.Place) -> bool {
+        let boot = kernel.empty()
+        switch self.plan.open(&var boot, disk, log) {
+            Option.none => boot.status != segment.Status.none.raw()
+            Option.some(built) => false
+        }
+    }
+    fn spoil(self: Self, first: place.Place, second: place.Place) -> bool {
+        let disk = first
+        const at = self.page.as<usize>() * disk.form.page + shift
+        early (&var disk).rot(at, flip) != shape.Fault.none => false
+        self.reject(disk, second)
+    }
+    fn smash(self: Self, first: place.Place, second: place.Place) -> bool {
+        let disk = first
+        const width = disk.form.page
+        early (&var disk).rot(shift, flip) != shape.Fault.none => false
+        early (&var disk).rot(width + shift, flip) != shape.Fault.none => false
+        self.refuse(disk, second)
+    }
+    fn taint(self: Self, first: place.Place, second: place.Place) -> bool {
+        let log = second
+        const at = self.tail.as<usize>() * log.form.page + shift
+        early (&var log).rot(at, flip) != shape.Fault.none => false
+        self.refuse(first, log)
+    }
+    fn data(self: Self, engine: &kernel.Engine) -> bool {
+        early self.page == meta.none => true
+        switch copy(engine.store.disk.form.span, &engine.store.disk) {
+            Option.none => false
+            Option.some(first) => switch copy(engine.log.form.span, &engine.log) {
+                Option.none => false
+                Option.some(second) => self.spoil(first, second)
+            }
+        }
+    }
+    fn dual(self: Self, engine: &kernel.Engine) -> bool {
+        switch copy(engine.store.disk.form.span, &engine.store.disk) {
+            Option.none => false
+            Option.some(first) => switch copy(engine.log.form.span, &engine.log) {
+                Option.none => false
+                Option.some(second) => self.smash(first, second)
+            }
+        }
+    }
+    fn log(self: Self, engine: &kernel.Engine) -> bool {
+        early self.tail == meta.none => true
+        switch copy(engine.store.disk.form.span, &engine.store.disk) {
+            Option.none => false
+            Option.some(first) => switch copy(engine.log.form.span, &engine.log) {
+                Option.none => false
+                Option.some(second) => self.taint(first, second)
+            }
+        }
+    }
+}
+
+pub fn check(page: u64, tail: u64, engine: &kernel.Engine) -> u8 {
+    const probe = Probe { page, tail, plan: engine.plan }
+    early !probe.data(engine) => 51
+    early !probe.dual(engine) => 52
+    early !probe.log(engine) => 53
+    0
+}
