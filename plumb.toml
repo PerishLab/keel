@@ -5,6 +5,11 @@ path = "lemmas/*"
 anchor = ["simplex.toml"]
 note = "Reusable deep-module storage and domain-model Lemmas."
 
+[[layout.seat]]
+path = "apps/*"
+anchor = ["main.sx"]
+note = "Native command-line applications."
+
 [[layout.file]]
 name = ["simplex.toml"]
 note = "Workspace manifest for simplex.workspace/v1."
@@ -22,13 +27,16 @@ ns = "keel"
 
 [release]
 authority = "https://releases.keel.perish.uk"
+binaries = ["keel"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+skill = true
 
 [release.simplex]
 registry = "perish"
 lemmas = ["keel"]
 
 [release.specs]
-issue = 228
-generation = "b8fc2040f59710c4a94f3ab453aee2a0bb8ff53f696a53663589d4c75952c91e"
+issue = 229
+generation = "1342f1b5261e80672f3384c98c4a66f1432e4ea932e36a219b5105dfe8e9ab8e"
 source = "https://specs.keel.perish.uk"
 version = "v0.0.1"

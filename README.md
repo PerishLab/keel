@@ -1,6 +1,6 @@
 # Keel
 
-`perish/keel` 是 Simplex 的一体化深模块存储与领域模型引擎 Lemma。存储内核采用纯 `.sx` 确定性计算：定偏移块设备契约 `Place`、双 `MetaPage`、不可变写时复制 B+Tree、Redo-only WAL 与零锁 MVCC；声明式资源、投影与迁移构成领域模型面。
+`perish/keel v0.34.0` 是 Simplex 的一体化深模块存储与领域模型引擎 Lemma。存储内核采用纯 `.sx` 确定性计算：定偏移块设备契约 `Place`、双 `MetaPage`、不可变写时复制 B+Tree、Redo-only WAL 与零锁 MVCC；声明式资源、投影与迁移构成领域模型面。
 
 ## 分层边界
 
@@ -10,7 +10,8 @@
 | 页封套与页池 | 自校验物理页头、显式 `Pin / Unpin` 与确定性驱逐 | 纯内存确定性计算 |
 | 空间位图与世代回收 | 最低空闲物理页分配、写事务暂存与旧页延迟回收 | 纯内存确定性计算 |
 | MetaPage / CoW B+Tree / WAL | 双元页、不可变路径复制、Redo 日志与检查点 | 纯内存确定性计算 |
-| 宿主文件适配 | 三端定偏移文件与物理刷盘 | 唯一接触宿主 `fs` 的外层适配面 |
+| 宿主文件适配 | 三端定偏移文件、目录租约与物理刷盘 | `keel.space.disk` |
+| Estate 与 CLI | 创世封印、主体授权、领域模型、代际迁移及本地操作投射 | `apps/keel` 读取命令、环境和磁盘 |
 
 ## 已交付契约
 
@@ -43,3 +44,51 @@
 `Estate.bootstrap` 同事务写入创世 `Seal`、首代规范 `Catalog` 与 `History(1)`；`Estate.check` / `Estate.catalog` / `Estate.review` 提供只读代际对账与演化差异预检，`Core.review` / `Core.migrate` / `Core.stage` 仅向经鉴权的 `Core` 开放只读复核、单事务原子代际迁移与历史演进审计链查询。
 
 外部单元测试与故障向量归档于 [Keel 规格源](https://specs.keel.perish.uk)。
+
+## 命令行
+
+```sh
+keel --help
+keel --version
+keel version --json
+keel contract --json
+keel inspect --json ./estate
+keel doctor ./estate
+keel evolve --check --json ./estate ./catalog.bin ./plan.tsv
+keel evolve --apply --json ./estate ./catalog.bin ./plan.tsv
+```
+
+`--version` 和 `version` 读取可执行映像中的 Wharf 绑定标记，开发构建显示 `keel v0.34.0`。 `contract` 显示 16 KiB 数据页、4 KiB WAL 帧以及页封套、MetaPage、日志和 Catalog 的格式号。
+
+命令以 `estate.lock`、`data.keel` 和 `log.keel` 打开既有 Estate。数据盘使用 16 KiB 页，WAL 使用 4 KiB 帧，扇区为 512 B，日志文件大小覆盖完整的 WAL 段环。`inspect` 和 `doctor` 可用 `KEEL_ESTATE` 指定目录。两者持共享租约，在内存中重放 WAL，显示两个 MetaPage 槽、活跃槽及检查点 LSN、创世状态和 Catalog 代际指纹。`doctor` 将可恢复的坏元页报告为健康检查失败。
+
+演化需要由操作系统授予的 Estate 文件访问权。调用方在 `KEEL_ACTOR` 提供创世根主体的 32 字节标识，使用 64 个小写十六进制字节表示。CLI 核对持久化创世封印后以 Core 执行。用 `catalog.pack` 把目标 Schema、目标代际和当前 Catalog 指纹写成 `catalog.bin`。前向演化只接受紧接当前代际的目标。
+
+可选的 `plan.tsv` 每行含一条规则，字段用制表符分隔。名称与 Schema 定义一致。
+
+| 规则 | 后续字段 |
+| --- | --- |
+| `rename` | 原资源名、目标资源名 |
+| `column` | 目标资源名、原字段名、目标字段名 |
+| `fill` | 目标资源名、目标字段名、`tuple.encode` 所生成的单列默认值的小写十六进制 |
+
+`--check` 在共享租约下返回 Schema 差异。`--apply` 持排他租约，将同一 WAL 段内生成的单笔迁移记录按扇区递增写入并显式同步。迁移所需空间超过当前空白 WAL 尾部时，命令返回失败，磁盘上的代际保持原值。退出码 `0` 表示完成，`1` 表示操作失败，`2` 表示参数或目标 Catalog 无效。使用 `--json` 时，参数与输入错误包含数字 `code`。
+
+## 在 Simplex Lemma 中接入
+
+消费方的 `simplex.toml` 使用完整发布坐标。
+
+```toml
+schema = "simplex.lemma/v1"
+
+[lemma]
+scope = "example"
+name = "ledger"
+version = "0.1.0"
+channel = "stable"
+
+[dependencies]
+keel = { scope = "perish", name = "keel", version = "0.34.0", channel = "stable" }
+```
+
+从 `keel.place` 建立定偏移介质，从 `keel.root.engine.kernel` 打开事务引擎，再用 `keel.space.model.schema` 声明资源和关系。通过 `keel.root.gate.estate` 执行创世封印、授权读写和代际演化。外部规格用 Concord 的 Anchor、Member、Claim 和 Plan 账本验证唯一性、引用保护、修订冲突、作用域隔离和恢复。Claim 的租约索引以仓库和文件路径为键，同一仓库中争用租约的 Member 使用同一作用域。

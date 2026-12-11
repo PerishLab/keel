@@ -1,0 +1,63 @@
+import audit
+import change
+import command
+import disk
+import process
+import release
+import write
+
+fn help() -> i64 {
+    let line = write.open()
+    line.text("Usage: keel --help | --version\n")
+    line.text("       keel version | contract [--json]\n")
+    line.text("       keel inspect | doctor [--json] [ESTATE]\n")
+    line.text("       keel evolve (--check | --apply) [--json] ESTATE CATALOG [PLAN]\n")
+    line.text("ESTATE contains data.keel and log.keel. Inspect and doctor accept KEEL_ESTATE.\n")
+    line.text("CATALOG is a Keel Catalog record. Apply requires locally authorized Core credentials.\n")
+    line.finish()
+}
+
+fn evolve(count: usize) -> Option<command.Request> {
+    const mode = command.argument(2)?
+    const verb = command.code(&mode)?
+    early verb != command.Verb.check && verb != command.Verb.apply => Option.none
+    command.read(verb, command.Span { start: 3, stop: count })
+}
+
+fn read() -> Option<command.Request> {
+    const count = process.count()
+    early count <= 1 => command.read(command.Verb.help, command.Span { start: count, stop: count })
+    const word = command.argument(1)?
+    early &word == "evolve" => evolve(count)
+    const verb = command.code(&word)?
+    early verb == command.Verb.check || verb == command.Verb.apply => Option.none
+    command.read(verb, command.Span { start: 2, stop: count })
+}
+
+fn report(store: &disk.Store, request: &command.Request) -> i64 {
+    early request.verb >= command.Verb.check.raw() => change.run(request, store)
+    audit.run(request.machine, request.verb == command.Verb.doctor.raw(), store)
+}
+
+fn inspect(request: &command.Request) -> i64 {
+    early request.folder.len() == 0 => write.error(request.machine, "Estate path required", write.invalid)
+    switch disk.open(&request.folder, request.verb == command.Verb.apply.raw()) {
+        Result.err(code) => write.error(request.machine, "cannot open Estate images or lease", write.failed)
+        Result.ok(store) => {
+            const status = report(&store, request)
+            early !store.close() => write.failed
+            status
+        }
+    }
+}
+
+pub fn main() -> i64 {
+    switch read() {
+        Option.none => write.error(command.machine(), "invalid arguments, see keel --help", write.invalid)
+        Option.some(request) => {
+            early request.verb == command.Verb.help.raw() => help()
+            early request.verb <= command.Verb.contract.raw() => release.run(request.machine, request.verb == command.Verb.contract.raw())
+            inspect(&request)
+        }
+    }
+}

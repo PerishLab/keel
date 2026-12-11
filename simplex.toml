@@ -1,3 +1,4 @@
 schema = "simplex.workspace/v1"
 lemmas = ["keel"]
+apps = ["keel"]
 terms = ["ftl", "lsn", "journal", "chaos", "estate"]
