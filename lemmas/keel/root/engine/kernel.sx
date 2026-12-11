@@ -208,7 +208,8 @@ Engine : Self {
         }
     }
     pub fn snapshot(self: &var Self) -> Option<snapshot.Snapshot> {
-        self.track.snapshot(&var self.store.pages)
+        const water = self.track.water()
+        snapshot.hold(water.root, water.epoch, self.store.disk.form.page, &var self.store.pages)
     }
     pub fn read(self: &var Self, snap: &snapshot.Snapshot, key: &[u8]) -> snapshot.Value {
         lookup(key, snap, &var self.store)

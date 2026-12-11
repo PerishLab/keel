@@ -1,0 +1,177 @@
+import command
+import disk
+import env
+import keel.place
+import keel.root.engine.kernel
+import keel.root.gate.{actor, birth, estate, scope}
+import keel.root.journal.{record, segment}
+import keel.root.meta
+import keel.space.disk.file
+import keel.space.evolve.{apply, catalog, diff, plan}
+import keel.space.model.field
+import rule
+import write
+
+const room: u64 = 32768
+
+struct Job {
+    core: estate.Core
+    steps: plan.Plan
+    machine: bool
+}
+
+struct Stable {
+    root: meta.Meta
+    head: segment.Segment
+    cursor: u64
+}
+
+Stable : Copy {}
+
+fn lookup(raw: &var [u8]) -> Option<usize> {
+    let key: [u8; 16] = [write.zero; 16]
+    const width = "KEEL_ACTOR".write(&var key, 0)
+    switch env.find(&key[..width], raw) {
+        Result.err(error) => Option.none
+        Result.ok(size) => size
+    }
+}
+
+fn root(engine: &var kernel.Engine) -> Option<estate.Core> {
+    const state = birth.load(0, engine)
+    early state.status != scope.Status.sealed.raw() => Option.none
+    const seal = state.record?
+    let raw: [u8; 64] = [write.zero; 64]
+    const identity = lookup(&var raw)?
+    const named = rule.actor(&raw[..identity])?
+    early &named != &seal.root => Option.none
+    const claim = actor.Claim { actor: named, scope: seal.estate, estate: seal.estate, core: true }
+    const grants: [actor.Grant; 0] = []
+    Option.some(estate.core(actor.verified(claim, &grants)?))
+}
+
+fn steps(request: &command.Request, target: &catalog.Catalog, current: &catalog.Catalog) -> Option<plan.Plan> {
+    const same = catalog.match(target.digest.main, target.digest.twin, current.digest.main, current.digest.twin)
+    early same && target.epoch == current.epoch => Option.some(plan.open().from(current.digest).epoch(current.epoch))
+    early current.epoch >= target.epoch || target.epoch - current.epoch != 1 => Option.none
+    const initial = plan.open().from(target.parent).epoch(target.epoch - 1)
+    rule.load(&request.rules, &target.model, initial)
+}
+
+fn verdict(code: u8) -> Text {
+    early code == diff.Verdict.same.raw() => "same"
+    early code == diff.Verdict.forward.raw() => "forward"
+    early code == diff.Verdict.reject.raw() => "reject"
+    "fault"
+}
+
+fn review(report: diff.Report, machine: bool) -> i64 {
+    let line = write.open()
+    line.text(write.label(machine, "{\"verdict\":\"", "verdict "))
+    line.text(verdict(report.verdict))
+    line.text(write.label(machine, "\",\"reason\":", " reason "))
+    line.count(report.reason.as<u64>())
+    line.text(write.label(machine, ",\"epoch\":", "\nepoch "))
+    line.count(report.epoch)
+    line.text(write.label(machine, ",\"current\":\"", "\ncurrent "))
+    line.hex(report.current.main)
+    line.hex(report.current.twin)
+    line.text(write.label(machine, "\",\"target\":\"", "\ntarget "))
+    line.hex(report.target.main)
+    line.hex(report.target.twin)
+    line.text(write.label(machine, "\"", ""))
+    const status = write.finish(&var line, machine)
+    early report.verdict == diff.Verdict.same.raw() || report.verdict == diff.Verdict.forward.raw() => status
+    write.failed
+}
+
+fn receipt(report: apply.Receipt, machine: bool) -> i64 {
+    let line = write.open()
+    line.text(write.label(machine, "{\"verdict\":\"", "verdict "))
+    line.text(verdict(report.verdict))
+    line.text(write.label(machine, "\",\"status\":", " status "))
+    line.count(report.status.as<u64>())
+    line.text(write.label(machine, ",\"reason\":", " reason "))
+    line.count(report.reason.as<u64>())
+    line.text(write.label(machine, ",\"epoch\":", "\nepoch "))
+    line.count(report.epoch)
+    line.text(write.label(machine, ",\"lsn\":", " LSN "))
+    line.count(report.lsn)
+    line.text(write.label(machine, ",\"rows\":", " rows "))
+    line.count(report.rows)
+    const status = write.finish(&var line, machine)
+    early report.status != field.Status.none.raw() => write.failed
+    status
+}
+
+fn flush(device: &file.Device, start: usize, raw: &[u8]) -> bool {
+    const sector = device.form.sector
+    for index in 0..raw.len() / sector {
+        const at = index * sector
+        const wrote = device.write(start + at, &raw[at..at + sector])
+        early wrote != file.Status.none || device.sync() != file.Status.none => false
+    }
+    true
+}
+
+fn clean(device: &file.Device, start: usize, end: usize) -> bool {
+    const width = device.form.page
+    let raw = List.filled(width, write.zero)
+    for index in start..end {
+        early device.load(index.as<u64>(), &var raw) != file.Status.none => false
+        early !meta.blank(&raw) => false
+    }
+    true
+}
+
+fn persist(prior: Stable, engine: &var kernel.Engine, log: &file.Device, lsn: u64) -> bool {
+    const next = engine.track.deck.head
+    const end = engine.track.deck.cursor
+    const water = engine.track.water()
+    const head = prior.head
+    const cursor = prior.cursor
+    const page = head.width
+    const active = engine.check()
+    early active.epoch != prior.root.epoch || active.lsn != prior.root.lsn => false
+    early !next.same(head) || end <= cursor || water.lsn != lsn => false
+    early !clean(log, cursor.as<usize>(), head.stop().as<usize>()) => false
+    const loaded = record.read(cursor, head, &var engine.log)
+    const meta = loaded.record.meta
+    early loaded.status != segment.Status.none.raw() || meta.lsn != lsn || cursor + meta.parts.as<u64>() != end => false
+    const start = cursor.as<usize>() * page
+    const stop = end.as<usize>() * page
+    flush(log, start, &engine.log.base[start..stop])
+}
+
+fn execute(store: &disk.Store, request: &command.Request, target: catalog.Catalog) -> Option<i64> {
+    let journal = disk.pull(&store.log)?
+    const layout = disk.layout(&var journal)?
+    let boot = kernel.empty()
+    let live = layout.open(&var boot, disk.pull(&store.data)?, journal)?
+    const core = root(&var live)?
+    const saved = catalog.read(0, &var live)
+    early saved.status != catalog.Status.none.raw() => Option.none
+    const plan = steps(request, &target, &saved.catalog)?
+    const prior = Stable { root: live.check(), head: live.track.deck.head, cursor: live.track.deck.cursor }
+    let gate = estate.open(target.model, live)
+    const job = Job { core, steps: plan, machine: request.machine }
+    early request.verb == command.Verb.check.raw() => Option.some(review(job.core.review(&job.steps, &var gate), job.machine))
+    const done = job.core.migrate(&job.steps, &var gate)
+    early done.status != field.Status.none.raw() || done.lsn == 0 => Option.some(receipt(done, job.machine))
+    let engine = gate.detach()
+    early !persist(prior, &var engine, &store.log, done.lsn) => Option.some(write.error(job.machine, "cannot publish WAL append, inspect Estate before retry", write.failed))
+    Option.some(receipt(done, job.machine))
+}
+
+pub fn run(request: &command.Request, store: &disk.Store) -> i64 {
+    const raw = switch disk.load(&request.target, room) {
+        Option.none => command.empty()
+        Option.some(bytes) => bytes
+    }
+    const loaded = catalog.unpack(&raw)
+    early loaded.status != catalog.Status.none.raw() => write.error(request.machine, "invalid target Catalog record", write.invalid)
+    switch execute(store, request, loaded.catalog) {
+        Option.none => write.error(request.machine, "Estate, Core identity, or migration plan rejected", write.failed)
+        Option.some(status) => status
+    }
+}

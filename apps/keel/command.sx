@@ -1,0 +1,124 @@
+import env
+import keel.tree.order
+import process
+import write
+
+pub const limit: usize = 4095
+
+pub struct Request {
+    pub verb: u8
+    pub machine: bool
+    pub folder: List<u8>
+    pub target: List<u8>
+    pub rules: List<u8>
+}
+
+pub enum Verb: u8 {
+    help = 0
+    version = 1
+    contract = 2
+    inspect = 3
+    doctor = 4
+    check = 5
+    apply = 6
+}
+
+Verb : Copy {}
+
+pub fn argument(index: usize) -> Option<List<u8>> {
+    let raw = List.filled(limit, write.zero)
+    switch process.argument(index, &var raw) {
+        Result.err(error) => Option.none
+        Result.ok(found) => switch found {
+            Option.none => Option.none
+            Option.some(size) => Option.some(copy(&raw[..size]))
+        }
+    }
+}
+
+pub fn copy(raw: &[u8]) -> List<u8> {
+    let out = List.filled(raw.len(), write.zero)
+    (&var out).copy(raw)
+    out
+}
+
+fn folder() -> List<u8> {
+    let raw = List.filled(limit, write.zero)
+    let key: [u8; 16] = [write.zero; 16]
+    const width = "KEEL_ESTATE".write(&var key, 0)
+    switch env.find(&key[..width], &var raw) {
+        Result.err(error) => List.filled(0, write.zero)
+        Result.ok(found) => switch found {
+            Option.none => List.filled(0, write.zero)
+            Option.some(size) => copy(&raw[..size])
+        }
+    }
+}
+
+pub fn code(raw: &[u8]) -> Option<Verb> {
+    early raw == "--help" => Option.some(Verb.help)
+    early raw == "--version" || raw == "version" => Option.some(Verb.version)
+    early raw == "contract" => Option.some(Verb.contract)
+    early raw == "inspect" => Option.some(Verb.inspect)
+    early raw == "doctor" => Option.some(Verb.doctor)
+    early raw == "--check" => Option.some(Verb.check)
+    early raw == "--apply" => Option.some(Verb.apply)
+    Option.none
+}
+
+pub fn empty() -> List<u8> {
+    List.filled(0, write.zero)
+}
+
+pub struct Span {
+    pub start: usize
+    pub stop: usize
+}
+
+Span : Copy {}
+
+fn slot(span: Span) -> Option<List<u8>> {
+    early span.start >= span.stop => Option.some(empty())
+    const value = argument(span.start)?
+    early value.len() == 0 || &value ~ `^-` => Option.none
+    Option.some(value)
+}
+
+fn flag(index: usize) -> bool {
+    switch argument(index) {
+        Option.none => false
+        Option.some(raw) => &raw == "--json"
+    }
+}
+
+pub fn machine() -> bool {
+    for index in 1..process.count() {
+        early flag(index) => true
+    }
+    false
+}
+
+fn location(verb: Verb, span: Span) -> Option<List<u8>> {
+    const local = verb == Verb.inspect || verb == Verb.doctor
+    early local && span.start == span.stop => Option.some(folder())
+    slot(span)
+}
+
+pub fn read(verb: Verb, span: Span) -> Option<Request> {
+    const start = span.start
+    const end = span.stop
+    const first = start < end && flag(start)
+    const last = start < end && !first && flag(end - 1)
+    const begin = start + order.pick(first, 1, 0).as<usize>()
+    const stop = end - order.pick(last, 1, 0).as<usize>()
+    const count = stop - begin
+    const machine = first || last
+    const evolve = verb == Verb.check || verb == Verb.apply
+    early evolve && (count < 2 || count > 3) => Option.none
+    early !evolve && count > 1 => Option.none
+    early verb.raw() < Verb.inspect.raw() && count != 0 => Option.none
+    const home = location(verb, Span { start: begin, stop })?
+    const target = slot(Span { start: begin + 1, stop })?
+    const rules = slot(Span { start: begin + 2, stop })?
+    Option.some(Request { verb: verb.raw(), machine, folder: home, target, rules })
+}

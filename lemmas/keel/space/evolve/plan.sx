@@ -85,40 +85,49 @@ Plan : Self {
     pub fn rename(self: Self, old: Text, next: Text) -> Option<Plan> {
         const first = field.text(old)
         const second = field.text(next)
-        early !valid(first.slice()) || !valid(second.slice()) => Option.none
+        self.title(first.slice(), second.slice())
+    }
+    pub fn title(self: Self, first: &[u8], second: &[u8]) -> Option<Plan> {
+        early !valid(first) || !valid(second) => Option.none
         const start = self.meta[Meta.bytes.raw()]
-        let out = self.save(first.slice())
+        let out = self.save(first)
         const middle = out.meta[Meta.bytes.raw()]
-        out = out.save(second.slice())
-        const row: [u64; 8] = [Kind.table.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), 0, 0, 0]
+        out = out.save(second)
+        const row: [u64; 8] = [Kind.table.raw().as<u64>(), start, first.len().as<u64>(), middle, second.len().as<u64>(), 0, 0, 0]
         Option.some(out.push(&row))
     }
     pub fn column(self: Self, table: Text, old: Text, next: Text) -> Option<Plan> {
         const first = field.text(table)
         const second = field.text(old)
         const third = field.text(next)
-        early !valid(first.slice()) || !valid(second.slice()) || !valid(third.slice()) => Option.none
+        self.label(first.slice(), second.slice(), third.slice())
+    }
+    pub fn label(self: Self, first: &[u8], second: &[u8], third: &[u8]) -> Option<Plan> {
+        early !valid(first) || !valid(second) || !valid(third) => Option.none
         const start = self.meta[Meta.bytes.raw()]
-        let out = self.save(first.slice())
+        let out = self.save(first)
         const middle = out.meta[Meta.bytes.raw()]
-        out = out.save(second.slice())
+        out = out.save(second)
         const last = out.meta[Meta.bytes.raw()]
-        out = out.save(third.slice())
-        const row: [u64; 8] = [Kind.field.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), last, third.slice().len().as<u64>(), 0]
+        out = out.save(third)
+        const row: [u64; 8] = [Kind.field.raw().as<u64>(), start, first.len().as<u64>(), middle, second.len().as<u64>(), last, third.len().as<u64>(), 0]
         Option.some(out.push(&row))
     }
     pub fn fill(self: Self, table: Text, name: Text, value: field.Value) -> Option<Plan> {
         const first = field.text(table)
         const second = field.text(name)
-        early !valid(first.slice()) || !valid(second.slice()) => Option.none
+        self.supply(first.slice(), second.slice(), value)
+    }
+    pub fn supply(self: Self, first: &[u8], second: &[u8], value: field.Value) -> Option<Plan> {
+        early !valid(first) || !valid(second) => Option.none
         const slot = self.values.size()
         const next = self.values.push(value)?
         let out = Plan { values: next, ..self }
         const start = out.meta[Meta.bytes.raw()]
-        out = out.save(first.slice())
+        out = out.save(first)
         const middle = out.meta[Meta.bytes.raw()]
-        out = out.save(second.slice())
-        const row: [u64; 8] = [Kind.fill.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), 0, 0, slot.as<u64>()]
+        out = out.save(second)
+        const row: [u64; 8] = [Kind.fill.raw().as<u64>(), start, first.len().as<u64>(), middle, second.len().as<u64>(), 0, 0, slot.as<u64>()]
         Option.some(out.push(&row))
     }
     pub fn pinned(self: &Self) -> bool {

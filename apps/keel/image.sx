@@ -1,0 +1,134 @@
+import keel.seal
+
+pub const room: usize = 4096
+
+enum Width: usize {
+    short = 2
+    long = 4
+    word = 8
+    elf = 64
+    portable = 40
+    mach = 80
+}
+
+Width : Copy {}
+
+struct Span {
+    at: usize
+    size: usize
+}
+
+Span : Copy {}
+
+fn word(raw: &[u8], at: usize, width: Width) -> usize {
+    const size = width.raw()
+    early at > raw.len() || size > raw.len() - at => 0
+    seal.read(raw, at, size).as<usize>()
+}
+
+fn region(raw: &[u8], span: Span) -> usize {
+    early span.size != room || span.at == 0 || span.at > raw.len() => 0
+    early span.size > raw.len() - span.at => 0
+    span.at
+}
+
+fn elf(raw: &[u8]) -> usize {
+    const start: usize = 40
+    const extent: usize = 58
+    const size: usize = 60
+    const labels: usize = 62
+    const offset: usize = 24
+    const bytes: usize = 32
+    const table = word(raw, start, Width.word)
+    const width = word(raw, extent, Width.short)
+    const count = word(raw, size, Width.short)
+    const index = word(raw, labels, Width.short)
+    early width != Width.elf.raw() || index >= count || table > raw.len() => 0
+    early count * width > raw.len() - table => 0
+    const names = word(raw, table + index * width + offset, Width.word)
+    early names >= raw.len() => 0
+    const length: usize = 7
+    for section in 0..count {
+        const at = table + section * width
+        const name = names + word(raw, at, Width.long)
+        early name > raw.len() || length > raw.len() - name => continue
+        early &raw[name..name + length] != ".relid\0" => continue
+        early true => region(raw, Span { at: word(raw, at + offset, Width.word), size: word(raw, at + bytes, Width.word) })
+    }
+    0
+}
+
+fn portable(raw: &[u8]) -> usize {
+    const root: usize = 60
+    const signature: usize = 0x4550
+    const rows: usize = 6
+    const extra: usize = 20
+    const head: usize = 24
+    const label: usize = 8
+    const bytes: usize = 16
+    const start = word(raw, root, Width.long)
+    early word(raw, start, Width.long) != signature => 0
+    const count = word(raw, start + rows, Width.short)
+    const table = start + head + word(raw, start + extra, Width.short)
+    const width = Width.portable.raw()
+    early table > raw.len() || count * width > raw.len() - table => 0
+    for section in 0..count {
+        const at = table + section * width
+        early &raw[at..at + label] != ".relid\0\0" => continue
+        const size = word(raw, at + label, Width.long)
+        early word(raw, at + bytes, Width.long) < size => 0
+        early true => region(raw, Span { at: word(raw, at + extra, Width.long), size })
+    }
+    0
+}
+
+fn segment(raw: &[u8], span: Span) -> usize {
+    const code: usize = 0x19
+    const label: usize = 8
+    const edge: usize = 24
+    const rows: usize = 64
+    const head: usize = 72
+    const name: usize = 16
+    const bytes: usize = 40
+    const offset: usize = 48
+    const at = span.at
+    early span.size < head || word(raw, at, Width.long) != code => 0
+    early &raw[at + label..at + edge] != "__DATA\0\0\0\0\0\0\0\0\0\0" => 0
+    const count = word(raw, at + rows, Width.long)
+    const width = Width.mach.raw()
+    early count > (span.size - head) / width => 0
+    for section in 0..count {
+        const start = at + head + section * width
+        early &raw[start..start + name] != "__relid\0\0\0\0\0\0\0\0\0" => continue
+        early true => region(raw, Span { at: word(raw, start + offset, Width.long), size: word(raw, start + bytes, Width.word) })
+    }
+    0
+}
+
+fn mach(raw: &[u8]) -> usize {
+    const rows: usize = 16
+    const start: usize = 32
+    const length: usize = 4
+    const minimum: usize = 8
+    let at = start
+    const count = word(raw, rows, Width.long)
+    for index in 0..count {
+        const width = word(raw, at + length, Width.long)
+        early width < minimum || at > raw.len() || width > raw.len() - at => 0
+        const found = segment(raw, Span { at, size: width })
+        early found != 0 => found
+        at += width
+    }
+    0
+}
+
+pub fn find(raw: &[u8]) -> usize {
+    const linux: usize = 0x464c457f
+    const apple: usize = 0xfeedfacf
+    const windows: usize = 0x5a4d
+    const magic = word(raw, 0, Width.long)
+    early magic == linux => elf(raw)
+    early magic == apple => mach(raw)
+    early word(raw, 0, Width.short) == windows => portable(raw)
+    0
+}

@@ -1,0 +1,197 @@
+import command
+import fs
+import keel.{place, shape}
+import keel.root.engine.kernel
+import keel.root.journal.segment
+import keel.space.disk.file
+import keel.tree.order
+import write
+
+const slash: u8 = 47
+const back: u8 = 92
+
+pub struct Store {
+    lease: fs.Lock
+    pub data: file.Device
+    pub log: file.Device
+}
+
+pub fn join(folder: &[u8], leaf: &[u8]) -> Option<List<u8>> {
+    early folder.len() == 0 || leaf.len() == 0 => Option.none
+    const tail = folder[folder.len() - 1]
+    const pad = order.pick(tail == slash || tail == back, 0, 1).as<usize>()
+    const start = folder.len() + pad
+    const size = start + leaf.len()
+    early size >= command.limit => Option.none
+    let raw = List.filled(size, slash)
+    (&var raw[..folder.len()]).copy(folder)
+    (&var raw[start..]).copy(leaf)
+    Option.some(raw)
+}
+
+fn path(folder: &[u8], leaf: Text) -> Result<List<u8>, file.Status> {
+    let raw: [u8; 32] = [write.zero; 32]
+    const count = leaf.write(&var raw, 0)
+    switch join(folder, &raw[..count]) {
+        Option.none => Result.err(file.Status.bound)
+        Option.some(value) => Result.ok(value)
+    }
+}
+
+fn fill(raw: &var [u8], handle: &fs.File) -> Option<usize> {
+    let start: usize = 0
+    for index in 0..raw.len() {
+        early start == raw.len() => break
+        const got = switch fs.read(handle, start.as<u64>(), &var raw[start..]) {
+            Result.err(error) => 0
+            Result.ok(size) => size
+        }
+        early got == 0 || got > raw.len() - start => Option.none
+        start += got
+    }
+    Option.some(start)
+}
+
+fn fetch(handle: &fs.File, room: u64) -> Option<List<u8>> {
+    const size = switch fs.size(handle) {
+        Result.err(error) => 0
+        Result.ok(size) => size
+    }
+    early size == 0 || size > room => Option.none
+    let raw = List.filled(size.as<usize>(), write.zero)
+    early raw.len() != size.as<usize>() => Option.none
+    const got = fill(&var raw, handle)?
+    early got != raw.len() => Option.none
+    Option.some(raw)
+}
+
+pub fn load(name: &[u8], room: u64) -> Option<List<u8>> {
+    switch fs.open(name, fs.Access.read) {
+        Result.err(error) => Option.none
+        Result.ok(handle) => {
+            const raw = fetch(&handle, room)
+            fs.close(handle)
+            raw
+        }
+    }
+}
+
+fn size(handle: fs.File) -> Result<usize, file.Status> {
+    const form = fs.size(&handle)
+    fs.close(handle)
+    switch form {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(bytes) => limit(bytes)
+    }
+}
+
+fn limit(bytes: u64) -> Result<usize, file.Status> {
+    const maximum: u64 = 268435456
+    early bytes == 0 || bytes > maximum => Result.err(file.Status.bound)
+    Result.ok(bytes.as<usize>())
+}
+
+fn extent(name: &[u8]) -> Result<usize, file.Status> {
+    switch fs.open(name, fs.Access.read) {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(handle) => size(handle)
+    }
+}
+
+fn device(name: &[u8], width: usize, access: fs.Access) -> Result<file.Device, file.Status> {
+    const span = extent(name)?
+    const form = shape.Shape { sector: shape.grain, page: width, span }
+    file.open(name, form, access)
+}
+
+fn lease(change: bool) -> fs.Lease {
+    early change => fs.Lease.exclusive
+    fs.Lease.shared
+}
+
+fn permission(change: bool) -> fs.Access {
+    early change => fs.Access.write
+    fs.Access.read
+}
+
+fn closed(handle: fs.File) -> Result<usize, file.Status> {
+    switch fs.close(handle) {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(done) => Result.ok(done)
+    }
+}
+
+fn check(name: &[u8]) -> Result<usize, file.Status> {
+    switch fs.open(name, fs.Access.read) {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(handle) => closed(handle)
+    }
+}
+
+fn acquire(name: &[u8], change: bool) -> Result<fs.Lock, file.Status> {
+    const opened = check(name)?
+    early opened != 0 => Result.err(file.Status.fault)
+    switch fs.lock(name, lease(change)) {
+        Result.err(error) => Result.err(file.lift(error))
+        Result.ok(handle) => Result.ok(handle)
+    }
+}
+
+fn release(lease: fs.Lock, code: file.Status) -> Result<Store, file.Status> {
+    fs.release(lease)
+    Result.err(code)
+}
+
+fn hold(lease: fs.Lock, data: file.Device, name: &[u8], access: fs.Access) -> Result<Store, file.Status> {
+    switch device(name, shape.compact, access) {
+        Result.err(code) => {
+            data.close()
+            release(lease, code)
+        }
+        Result.ok(log) => Result.ok(Store { lease, data, log })
+    }
+}
+
+pub fn open(folder: &[u8], change: bool) -> Result<Store, file.Status> {
+    const first = path(folder, "data.keel")?
+    const second = path(folder, "log.keel")?
+    const lock = path(folder, "estate.lock")?
+    const lease = acquire(&lock, change)?
+    switch device(&first, shape.wide, fs.Access.read) {
+        Result.err(code) => release(lease, code)
+        Result.ok(data) => hold(lease, data, &second, permission(change))
+    }
+}
+
+pub fn layout(log: &var place.Place) -> Option<kernel.Plan> {
+    const pages = (log.form.span / log.form.page).as<u64>()
+    const cache: usize = 32
+    const room: usize = 4096
+    for index in 0..pages {
+        const head = segment.load(index, log)
+        early head.status != segment.Status.none.raw() => continue
+        const stride = head.head.pages
+        early index % stride != 0 => continue
+        const slots = (pages / stride).as<usize>()
+        early slots < 2 => continue
+        early true => Option.some(kernel.Plan { cache, room, slots, stride, auto: 0, quota: 0 })
+    }
+    Option.none
+}
+
+pub fn pull(device: &file.Device) -> Option<place.Place> {
+    let disk = place.open(device.form)?
+    early device.pull(&var disk) != file.Status.none => Option.none
+    Option.some(disk)
+}
+
+Store : Self {
+    pub fn close(self: Self) -> bool {
+        const data = self.data.close()
+        const log = self.log.close()
+        switch fs.release(self.lease) {
+            Result.err(error) => false
+            Result.ok(done) => data == file.Status.none && log == file.Status.none && done == 0
+        }
+    }
+}

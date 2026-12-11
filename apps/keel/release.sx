@@ -1,0 +1,132 @@
+import command
+import disk
+import env
+import image
+import keel.{page, seal, shape}
+import keel.root.journal.record
+import keel.root.meta
+import keel.space.evolve.catalog
+import keel.tree.order
+import write
+
+const bound: u64 = 33554432
+
+fn local(path: Text) -> Option<List<u8>> {
+    let raw: [u8; 32] = [write.zero; 32]
+    const size = path.write(&var raw, 0)
+    disk.load(&raw[..size], bound)
+}
+
+fn candidate(folder: &[u8], leaf: &[u8]) -> Option<List<u8>> {
+    early folder.len() == 0 => disk.load(leaf, bound)
+    const path = disk.join(folder, leaf)?
+    disk.load(&path, bound)
+}
+
+fn search(raw: &[u8], leaf: &[u8]) -> Option<List<u8>> {
+    let start: usize = 0
+    const colon: u8 = 58
+    const semicolon: u8 = 59
+    const split = order.pick(raw ~ `;`, semicolon.as<u64>(), colon.as<u64>()).as<u8>()
+    for end in 0..raw.len() + 1 {
+        early end < raw.len() && raw[end] != split => continue
+        const item = candidate(&raw[start..end], leaf)
+        switch item {
+            Option.some(bytes) => { early true => Option.some(bytes) }
+            Option.none => { start = end + 1 }
+        }
+    }
+    Option.none
+}
+
+fn lookup(leaf: &[u8]) -> Option<List<u8>> {
+    early leaf ~ `[/\\]` => disk.load(leaf, bound)
+    let raw = List.filled(command.limit, write.zero)
+    let key: [u8; 4] = [write.zero; 4]
+    "PATH".write(&var key, 0)
+    switch env.find(&key, &var raw) {
+        Result.err(error) => disk.load(leaf, bound)
+        Result.ok(found) => switch found {
+            Option.none => disk.load(leaf, bound)
+            Option.some(size) => search(&raw[..size], leaf)
+        }
+    }
+}
+
+fn source() -> Option<List<u8>> {
+    switch local("/proc/self/exe") {
+        Option.some(raw) => Option.some(raw)
+        Option.none => {
+            const leaf = command.argument(0)?
+            lookup(&leaf)
+        }
+    }
+}
+
+fn marker(raw: &[u8]) -> Option<List<u8>> {
+    const start = image.find(raw)
+    early start == 0 => Option.some(command.empty())
+    const region = &raw[start..start + image.room]
+    const prefix: usize = 16
+    const product: usize = 20
+    const length: usize = 248
+    const payload: usize = 288
+    const word: usize = 8
+    early &region[..prefix] != "RELEASE.IDENT.V2" || &region[prefix..product] != "KEEL" => Option.none
+    const size = seal.read(region, length, word).as<usize>()
+    early size == 0 => Option.some(command.empty())
+    early size > region.len() - payload => Option.none
+    const body = &region[payload..payload + size]
+    const spans = body.spans<1>(`"marker"[ \t]*:[ \t]*"(v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?)"`)
+    const left = spans[0][0]
+    const right = spans[0][1]
+    early right <= left || right - left > command.limit / word => Option.none
+    Option.some(command.copy(&body[left..right]))
+}
+
+fn show(raw: &[u8], line: &var write.Line) {
+    early raw.len() > 0 => line.raw(raw)
+    line.text("v0.34.0")
+}
+
+fn specs(machine: bool, line: &var write.Line) {
+    line.text(write.label(machine, ",\"page_bytes\":", "page bytes "))
+    line.count(shape.wide.as<u64>())
+    line.text(write.label(machine, ",\"wal_frame_bytes\":", "\nWAL frame bytes "))
+    line.count(shape.compact.as<u64>())
+    line.text(write.label(machine, ",\"page_envelope\":", "\npage envelope "))
+    line.count(page.version)
+    line.text(write.label(machine, ",\"page_overhead_bytes\":", "\npage overhead bytes "))
+    line.count(page.margin.as<u64>())
+    line.text(write.label(machine, ",\"meta_format\":", "\nMetaPage format "))
+    line.count(meta.version)
+    line.text(write.label(machine, ",\"wal_format\":", "\nWAL format "))
+    line.count(record.version)
+    line.text(write.label(machine, ",\"catalog_format\":", "\nCatalog format "))
+    line.count(catalog.format.as<u64>())
+}
+
+fn describe(raw: &[u8], machine: bool, full: bool) -> i64 {
+    let line = write.open()
+    line.text(write.label(machine, "{\"product\":\"keel\",\"version\":\"", "keel "))
+    show(raw, &var line)
+    line.text(write.label(machine, "\"", ""))
+    early !full => write.finish(&var line, machine)
+    line.text(write.label(machine, "", "\n"))
+    specs(machine, &var line)
+    write.finish(&var line, machine)
+}
+
+fn load() -> Option<List<u8>> {
+    switch source() {
+        Option.none => Option.some(command.empty())
+        Option.some(bytes) => marker(&bytes)
+    }
+}
+
+pub fn run(machine: bool, full: bool) -> i64 {
+    switch load() {
+        Option.none => write.error(machine, "invalid release identity", write.failed)
+        Option.some(value) => describe(&value, machine, full)
+    }
+}

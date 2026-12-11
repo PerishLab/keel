@@ -1,0 +1,143 @@
+import disk
+import keel.place
+import keel.root.engine.kernel
+import keel.root.gate.{birth, scope}
+import keel.root.journal.segment
+import keel.root.{meta, mount}
+import keel.space.evolve.catalog
+import write
+
+struct Slot {
+    pub status: meta.Status
+    pub meta: meta.Meta
+}
+
+Slot : Copy {}
+
+fn read(index: u64, data: &place.Place) -> Slot {
+    const start = index.as<usize>() * data.form.page
+    const raw = &data.base[start..start + data.form.page]
+    let item = meta.zero()
+    early meta.blank(raw) => Slot { status: meta.Status.empty, meta: item }
+    const status = meta.unpack(raw, index, data.form, &var item)
+    Slot { status, meta: item }
+}
+
+fn card(index: u64, line: &var write.Line, slot: Slot, machine: bool) {
+    line.text(write.label(machine, "{\"slot\":", "slot "))
+    line.count(index)
+    line.text(write.label(machine, ",\"status\":", " status "))
+    line.count(slot.status.raw().as<u64>())
+    early slot.status != meta.Status.none => row(machine, line)
+    line.text(write.label(machine, ",\"epoch\":", " epoch "))
+    line.count(slot.meta.epoch)
+    line.text(write.label(machine, ",\"checkpoint_lsn\":", " checkpoint LSN "))
+    line.count(slot.meta.lsn)
+    row(machine, line)
+}
+
+fn row(machine: bool, line: &var write.Line) {
+    line.text(write.label(machine, "}", "\n"))
+}
+
+fn absent() {}
+
+fn state(checked: &birth.State, machine: bool, saved: &catalog.Loaded, line: &var write.Line) {
+    line.text(write.label(machine, ",\"bootstrap_status\":", "Bootstrap status "))
+    line.count(checked.status.as<u64>())
+    line.text(write.label(machine, ",\"catalog_status\":", "\nCatalog status "))
+    line.count(saved.status.as<u64>())
+    early saved.status != catalog.Status.none.raw() => line.text("")
+    line.text(write.label(machine, ",\"catalog_epoch\":", "\nCatalog epoch "))
+    line.count(saved.catalog.epoch)
+    line.text(write.label(machine, ",\"fingerprint\":\"", "\nCatalog fingerprint "))
+    line.hex(saved.catalog.digest.main)
+    line.hex(saved.catalog.digest.twin)
+    line.text(write.label(machine, "\"", ""))
+}
+
+fn end(status: u8, machine: bool, line: &var write.Line) -> i64 {
+    line.text(write.label(machine, ",\"recovery_status\":", "recovery status "))
+    line.count(status.as<u64>())
+    write.finish(line, machine)
+    write.failed
+}
+
+fn inspect(report: kernel.Boot, machine: bool, engine: &var kernel.Engine, line: &var write.Line) -> i64 {
+    line.text(write.label(machine, ",\"active_slot\":", "active slot "))
+    line.count(meta.side(report.meta.epoch))
+    line.text(write.label(machine, ",\"checkpoint_lsn\":", "\ncheckpoint LSN "))
+    line.count(report.meta.lsn)
+    line.text(write.label(machine, ",\"replayed_lsn\":", "\nreplayed LSN "))
+    line.count(report.water.lsn)
+    const checked = birth.load(0, engine)
+    const saved = catalog.read(0, engine)
+    line.text(write.label(machine, "", "\n"))
+    state(&checked, machine, &saved, line)
+    const status = write.finish(line, machine)
+    const empty = checked.status == scope.Status.unsealed.raw() && saved.status == catalog.Status.empty.raw()
+    early empty => status
+    early checked.status != scope.Status.sealed.raw() || saved.status != catalog.Status.none.raw() => write.failed
+    status
+}
+
+struct View {
+    data: place.Place
+    machine: bool
+    degraded: bool
+}
+
+pub fn run(machine: bool, doctor: bool, store: &disk.Store) -> i64 {
+    switch disk.pull(&store.data) {
+        Option.none => write.error(machine, "cannot read Estate data image", write.failed)
+        Option.some(data) => report(data, store, machine, doctor)
+    }
+}
+
+fn report(source: place.Place, store: &disk.Store, machine: bool, doctor: bool) -> i64 {
+    let data = source
+    early data.form.span / data.form.page < meta.slots.as<usize>() => write.error(machine, "Estate data image has fewer than two MetaPage slots", write.failed)
+    let line = write.open()
+    line.text(write.label(machine, "{\"meta\":[", "MetaPage\n"))
+    const first = read(0, &data)
+    const last = read(1, &data)
+    card(0, &var line, first, machine)
+    line.text(write.label(machine, ",", ""))
+    card(1, &var line, last, machine)
+    line.text(write.label(machine, "]", ""))
+    const found = mount.recover(&var data)
+    line.text(write.label(machine, ",\"mount_status\":", "mount status "))
+    line.count(found.status.raw().as<u64>())
+    line.text(write.label(machine, ",\"degraded\":", " degraded "))
+    line.text(write.label(found.receipt.damaged, "true", "false"))
+    line.text(write.label(machine, "", "\n"))
+    const view = View { data, machine, degraded: doctor && found.receipt.damaged }
+    switch disk.pull(&store.log) {
+        Option.none => end(segment.Status.fault.raw(), machine, &var line)
+        Option.some(log) => recover(view, log, &var line)
+    }
+}
+
+fn recover(view: View, journal: place.Place, line: &var write.Line) -> i64 {
+    let log = journal
+    const machine = view.machine
+    switch disk.layout(&var log) {
+        Option.none => end(segment.Status.shape.raw(), machine, line)
+        Option.some(plan) => project(view, plan, log, line)
+    }
+}
+
+fn project(view: View, plan: kernel.Plan, log: place.Place, line: &var write.Line) -> i64 {
+    let report = kernel.empty()
+    const machine = view.machine
+    const degraded = view.degraded
+    const status = switch plan.open(&var report, view.data, log) {
+        Option.none => end(report.status, machine, line)
+        Option.some(engine) => {
+            let live = engine
+            inspect(report, machine, &var live, line)
+        }
+    }
+    early degraded => write.failed
+    status
+}

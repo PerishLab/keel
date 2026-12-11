@@ -1,0 +1,123 @@
+import disk
+import keel.root.command.stamp
+import keel.space.evolve.{map, plan}
+import keel.space.model.{field, schema, tuple}
+import write
+
+const tab: u8 = 9
+const newline: u8 = 10
+const returning: u8 = 13
+const room: u64 = 65536
+
+struct Span {
+    start: usize
+    stop: usize
+}
+
+Span : Copy {}
+
+struct Words {
+    verb: Span
+    name: Span
+    label: Span
+    tail: Span
+}
+
+Words : Copy {}
+
+fn take(raw: &[u8], start: usize) -> Span {
+    let stop = start
+    for index in start..raw.len() {
+        early raw[index] == tab => break
+        stop += 1
+    }
+    Span { start, stop }
+}
+
+fn split(raw: &[u8]) -> Option<Words> {
+    const verb = take(raw, 0)
+    early verb.stop >= raw.len() => Option.none
+    const name = take(raw, verb.stop + 1)
+    early name.stop >= raw.len() => Option.none
+    const label = take(raw, name.stop + 1)
+    early label.stop == raw.len() => Option.some(Words { verb, name, label, tail: Span { start: label.stop, stop: label.stop } })
+    const tail = take(raw, label.stop + 1)
+    early tail.stop != raw.len() => Option.none
+    Option.some(Words { verb, name, label, tail })
+}
+
+fn digit(byte: u8) -> Option<u8> {
+    const zero: u8 = 48
+    const nine: u8 = 57
+    const name: u8 = 97
+    const last: u8 = 102
+    const radix: u8 = 10
+    early byte >= zero && byte <= nine => Option.some(byte - zero)
+    early byte >= name && byte <= last => Option.some(byte - name + radix)
+    Option.none
+}
+
+pub fn hex(raw: &[u8]) -> Option<List<u8>> {
+    const width: usize = 2
+    const bits: u8 = 4
+    early raw.len() % width != 0 => Option.none
+    let bytes = List.filled(raw.len() / width, write.zero)
+    let cursor: usize = 0
+    for index in 0..bytes.len() {
+        const top = digit(raw[cursor])?
+        cursor += 1
+        const tail = digit(raw[cursor])?
+        cursor += 1
+        bytes[index] = (top << bits) | tail
+    }
+    Option.some(bytes)
+}
+
+pub fn actor(raw: &[u8]) -> Option<[u8; 32]> {
+    const bytes = hex(raw)?
+    early bytes.len() != stamp.width => Option.none
+    let named = stamp.zero
+    (&var named).copy(&bytes)
+    Option.some(named)
+}
+
+fn value(model: &schema.Schema, table: &[u8], name: &[u8], raw: &[u8]) -> Option<field.Value> {
+    const code = map.locate(table, model)?
+    const index = map.member(code, name, model)?
+    const spec = model.column(code, index)?
+    const bytes = hex(raw)?
+    const step = tuple.parse(&bytes, 0, spec)?
+    early step.next != bytes.len() => Option.none
+    Option.some(step.value)
+}
+
+fn line(raw: &[u8], model: &schema.Schema, steps: plan.Plan) -> Option<plan.Plan> {
+    early raw.len() == 0 => Option.some(steps)
+    const words = split(raw)?
+    const verb = &raw[words.verb.start..words.verb.stop]
+    const name = &raw[words.name.start..words.name.stop]
+    const last = &raw[words.label.start..words.label.stop]
+    early verb == "rename" && words.tail.start == words.label.stop => steps.title(name, last)
+    const tail = &raw[words.tail.start..words.tail.stop]
+    early verb == "column" => steps.label(name, last, tail)
+    early verb == "fill" => steps.supply(name, last, value(model, name, last, tail)?)
+    Option.none
+}
+
+fn clean(raw: &[u8]) -> &[u8] {
+    early raw.len() > 0 && raw[raw.len() - 1] == returning => &raw[..raw.len() - 1]
+    raw
+}
+
+pub fn load(name: &[u8], model: &schema.Schema, initial: plan.Plan) -> Option<plan.Plan> {
+    early name.len() == 0 => Option.some(initial)
+    const raw = disk.load(name, room)?
+    let out = initial
+    let start: usize = 0
+    for end in 0..raw.len() {
+        early raw[end] != newline => continue
+        out = line(clean(&raw[start..end]), model, out)?
+        start = end + 1
+    }
+    line(clean(&raw[start..]), model, out)
+}
