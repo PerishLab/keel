@@ -1,0 +1,161 @@
+import keel.root.command.{entry, stamp}
+import keel.seal
+
+pub const magic: u64 = 0x444d434c45454b31
+pub const version: u64 = 1
+pub const header: usize = 104
+pub const trailer: usize = 16
+pub const minimum: usize = 120
+const blank: u8 = 0
+
+enum Unit: usize {
+    short = 2
+    wide = 4
+    word = 8
+}
+
+Unit : Copy {}
+
+enum Spot: usize {
+    magic = 0
+    version = 8
+    count = 10
+    span = 12
+    lsn = 16
+    base = 24
+    stamp = 32
+}
+
+Spot : Copy {}
+
+pub enum Fault: u8 {
+    none = 0
+    short = 1
+    tail = 2
+    magic = 3
+    version = 4
+    corrupt = 5
+    verb = 6
+    bound = 7
+    shape = 8
+    count = 9
+}
+
+Fault : Copy {}
+
+pub struct Frame {
+    pub lsn: u64
+    pub base: u64
+    pub stamp: stamp.Stamp
+    pub batch: entry.Batch
+}
+
+pub struct Parsed {
+    pub fault: u8
+    pub frame: Frame
+}
+
+pub fn empty() -> Frame {
+    Frame {
+        lsn: 0,
+        base: 0,
+        stamp: stamp.empty(),
+        batch: entry.open(),
+    }
+}
+
+pub fn build(lsn: u64, base: u64, mark: stamp.Stamp, batch: entry.Batch) -> Frame {
+    Frame { lsn, base, stamp: mark, batch }
+}
+
+fn fail(fault: u8) -> Parsed {
+    Parsed { fault, frame: empty() }
+}
+
+fn lift(code: u8) -> u8 {
+    early code == entry.Fault.short.raw() => Fault.short.raw()
+    early code == entry.Fault.tail.raw() => Fault.tail.raw()
+    early code == entry.Fault.verb.raw() => Fault.verb.raw()
+    early code == entry.Fault.bound.raw() => Fault.bound.raw()
+    early code == entry.Fault.shape.raw() => Fault.shape.raw()
+    early code == entry.Fault.count.raw() => Fault.count.raw()
+    Fault.none.raw()
+}
+
+pub fn unpack(raw: &[u8]) -> Parsed {
+    const word = Unit.word.raw()
+    const short = Unit.short.raw()
+    const wide = Unit.wide.raw()
+    early raw.len() < minimum => fail(Fault.short.raw())
+    early seal.read(raw, Spot.magic.raw(), word) != magic => fail(Fault.magic.raw())
+    early seal.read(raw, Spot.version.raw(), short) != version => fail(Fault.version.raw())
+    const count = seal.read(raw, Spot.count.raw(), short).as<usize>()
+    early count > entry.limit => fail(Fault.count.raw())
+    const span = seal.read(raw, Spot.span.raw(), wide).as<usize>()
+    const room = raw.len() - minimum
+    early room < span => fail(Fault.short.raw())
+    early room > span => fail(Fault.tail.raw())
+    const end = header + span
+    const sum = seal.digest(&raw[..header], &raw[header..end])
+    const main = seal.read(raw, end, word)
+    const twin = seal.read(raw, end + word, word)
+    early sum.main != main || sum.twin != twin => fail(Fault.corrupt.raw())
+    const lsn = seal.read(raw, Spot.lsn.raw(), word)
+    const base = seal.read(raw, Spot.base.raw(), word)
+    const mark = switch stamp.unpack(raw, Spot.stamp.raw()) {
+        Option.none => stamp.empty()
+        Option.some(found) => found
+    }
+    const decoded = entry.decode(&raw[header..end], count)
+    early decoded.fault != entry.Fault.none.raw() => fail(lift(decoded.fault))
+    Parsed {
+        fault: Fault.none.raw(),
+        frame: Frame {
+            lsn,
+            base,
+            stamp: mark,
+            batch: decoded.batch,
+        },
+    }
+}
+
+Frame : Self {
+    pub fn bytes(self: &Self) -> usize {
+        minimum + self.batch.span()
+    }
+    pub fn fits(self: &Self, width: usize) -> bool {
+        self.batch.fits(width)
+    }
+    pub fn same(self: &Self, other: &Frame) -> bool {
+        early self.lsn != other.lsn || self.base != other.base => false
+        early !self.stamp.same(&other.stamp) => false
+        self.batch.same(&other.batch)
+    }
+    pub fn pack(self: &Self) -> List<u8> {
+        const word = Unit.word.raw()
+        const short = Unit.short.raw()
+        const wide = Unit.wide.raw()
+        const count = self.batch.size()
+        const span = self.batch.span()
+        const total = minimum + span
+        const end = header + span
+        let out = List.filled(total, blank)
+        seal.write(&var out, Spot.magic.raw(), magic, word)
+        seal.write(&var out, Spot.version.raw(), version, short)
+        seal.write(&var out, Spot.count.raw(), count.as<u64>(), short)
+        seal.write(&var out, Spot.span.raw(), span.as<u64>(), wide)
+        seal.write(&var out, Spot.lsn.raw(), self.lsn, word)
+        seal.write(&var out, Spot.base.raw(), self.base, word)
+        self.stamp.pack(&var out, Spot.stamp.raw())
+        self.batch.encode(&var out, header)
+        const sum = seal.digest(&out[..header], &out[header..end])
+        seal.write(&var out, end, sum.main, word)
+        seal.write(&var out, end + word, sum.twin, word)
+        out
+    }
+    pub fn seal(self: &Self) -> seal.Sum {
+        const raw = self.pack()
+        const end = raw.len() - trailer
+        seal.digest(&raw[..header], &raw[header..end])
+    }
+}

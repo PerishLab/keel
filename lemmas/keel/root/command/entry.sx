@@ -1,0 +1,260 @@
+import keel.seal
+import keel.tree.order
+
+pub const head: usize = 7
+pub const limit: usize = 1024
+pub const keys: usize = 1024
+pub const values: usize = 32768
+pub const derived: usize = 32
+const blank: u8 = 0
+
+enum Slot: usize {
+    kind = 0
+    head = 1
+    key = 2
+    body = 3
+    value = 4
+}
+
+Slot : Copy {}
+
+enum Unit: usize {
+    stride = 5
+    initial = 16
+    floor = 64
+    short = 2
+    wide = 4
+    split = 3
+}
+
+Unit : Copy {}
+
+pub enum Kind: u8 {
+    put = 1
+    erase = 2
+    absent = 3
+    equal = 4
+    derive = 5
+    copy = 6
+}
+
+Kind : Copy {}
+
+pub enum Fault: u8 {
+    none = 0
+    short = 1
+    tail = 2
+    verb = 3
+    bound = 4
+    shape = 5
+    count = 6
+}
+
+Fault : Copy {}
+
+pub struct Batch {
+    count: usize
+    used: usize
+    meta: List<u64>
+    bytes: List<u8>
+}
+
+pub struct Outcome {
+    pub fault: u8
+    pub batch: Batch
+}
+
+pub fn open() -> Batch {
+    const empty: u64 = 0
+    Batch {
+        count: 0,
+        used: 0,
+        meta: List.filled(Unit.initial.raw() * Unit.stride.raw(), empty),
+        bytes: List.filled(Unit.floor.raw(), blank),
+    }
+}
+
+pub fn valid(kind: u8) -> bool {
+    kind >= Kind.put.raw() && kind <= Kind.copy.raw()
+}
+
+pub fn check(kind: u8, key: usize, value: usize) -> u8 {
+    early !valid(kind) => Fault.verb.raw()
+    early key > keys || value > values => Fault.bound.raw()
+    const barren = kind == Kind.erase.raw() || kind == Kind.absent.raw()
+    early barren && value != 0 => Fault.shape.raw()
+    early kind == Kind.copy.raw() && value > keys => Fault.bound.raw()
+    Fault.none.raw()
+}
+
+fn paste(into: &var [u8], at: usize, from: &[u8]) {
+    early from.len() == 0
+    (&var into[at..at + from.len()]).copy(from)
+}
+
+struct Span {
+    need: usize
+    used: usize
+}
+
+Span : Copy {}
+
+fn expand(old: &[u64], span: Span) -> List<u64> {
+    const empty: u64 = 0
+    let size = old.len()
+    loop {
+        early size >= span.need => break
+        size = size * 2
+    }
+    let next = List.filled(size, empty)
+    for index in 0..span.used {
+        next[index] = old[index]
+    }
+    next
+}
+
+fn widen(old: &[u8], span: Span) -> List<u8> {
+    let size = old.len()
+    loop {
+        early size >= span.need => break
+        size = size * 2
+    }
+    let next = List.filled(size, blank)
+    paste(&var next, 0, &old[..span.used])
+    next
+}
+
+fn fail(fault: u8) -> Outcome {
+    Outcome { fault, batch: open() }
+}
+
+pub fn decode(raw: &[u8], count: usize) -> Outcome {
+    early count > limit => fail(Fault.count.raw())
+    let batch = open()
+    let at: usize = 0
+    for step in 0..count {
+        early step >= limit => fail(Fault.count.raw())
+        early raw.len() - at < head => fail(Fault.short.raw())
+        const kind = raw[at]
+        const front = seal.read(raw, at + 1, Unit.short.raw()).as<usize>()
+        const back = seal.read(raw, at + Unit.split.raw(), Unit.wide.raw()).as<usize>()
+        const flaw = check(kind, front, back)
+        early flaw != Fault.none.raw() => fail(flaw)
+        const body = at + head
+        early front + back > raw.len() - body => fail(Fault.short.raw())
+        const middle = body + front
+        const stop = middle + back
+        batch = batch.store(kind, &raw[body..middle], &raw[middle..stop])
+        at = stop
+    }
+    early at != raw.len() => fail(Fault.tail.raw())
+    Outcome { fault: Fault.none.raw(), batch }
+}
+
+Batch : Self {
+    fn grow(self: &Self, span: Span) -> Batch {
+        const stride = Unit.stride.raw()
+        const meta = expand(&self.meta, Span { need: span.need, used: self.count * stride })
+        const bytes = widen(&self.bytes, Span { need: span.used, used: self.used })
+        Batch { count: self.count, used: self.used, meta, bytes }
+    }
+    fn fit(self: Self, span: Span) -> Batch {
+        const full = span.need > self.meta.len() || span.used > self.bytes.len()
+        early !full => self
+        self.grow(span)
+    }
+    fn store(self: Self, kind: u8, key: &[u8], value: &[u8]) -> Batch {
+        const stride = Unit.stride.raw()
+        const need = (self.count + 1) * stride
+        const total = self.used + key.len() + value.len()
+        let out = self.fit(Span { need, used: total })
+        const first = out.used
+        const second = first + key.len()
+        paste(&var out.bytes, first, key)
+        paste(&var out.bytes, second, value)
+        const slot = out.count * stride
+        out.meta[slot + Slot.kind.raw()] = kind.as<u64>()
+        out.meta[slot + Slot.head.raw()] = first.as<u64>()
+        out.meta[slot + Slot.key.raw()] = key.len().as<u64>()
+        out.meta[slot + Slot.body.raw()] = second.as<u64>()
+        out.meta[slot + Slot.value.raw()] = value.len().as<u64>()
+        out.count += 1
+        out.used = total
+        out
+    }
+    pub fn push(self: Self, kind: u8, key: &[u8], value: &[u8]) -> Option<Batch> {
+        early self.count >= limit => Option.none
+        early check(kind, key.len(), value.len()) != Fault.none.raw() => Option.none
+        Option.some(self.store(kind, key, value))
+    }
+    pub fn erase(self: Self, key: &[u8]) -> Option<Batch> {
+        const empty = List.filled(1, blank)
+        self.push(Kind.erase.raw(), key, &empty[..0])
+    }
+    pub fn absent(self: Self, key: &[u8]) -> Option<Batch> {
+        const empty = List.filled(1, blank)
+        self.push(Kind.absent.raw(), key, &empty[..0])
+    }
+    pub fn size(self: &Self) -> usize {
+        self.count
+    }
+    pub fn span(self: &Self) -> usize {
+        self.count * head + self.used
+    }
+    pub fn kind(self: &Self, index: usize) -> u8 {
+        self.meta[index * Unit.stride.raw() + Slot.kind.raw()].as<u8>()
+    }
+    fn cut(self: &Self, index: usize, offset: usize) -> &[u8] {
+        const slot = index * Unit.stride.raw()
+        const start = self.meta[slot + offset].as<usize>()
+        const size = self.meta[slot + offset + 1].as<usize>()
+        &self.bytes[start..start + size]
+    }
+    pub fn key(self: &Self, index: usize) -> &[u8] {
+        self.cut(index, Slot.head.raw())
+    }
+    pub fn value(self: &Self, index: usize) -> &[u8] {
+        self.cut(index, Slot.body.raw())
+    }
+    pub fn fits(self: &Self, width: usize) -> bool {
+        const wide = order.key(width)
+        const tall = order.value(width)
+        early wide == 0 || tall == 0 => false
+        for index in 0..self.count {
+            const slot = index * Unit.stride.raw()
+            const kind = self.meta[slot + Slot.kind.raw()].as<u8>()
+            const front = self.meta[slot + Slot.key.raw()].as<usize>()
+            const back = self.meta[slot + Slot.value.raw()].as<usize>()
+            early front > wide || back > tall => false
+            early kind == Kind.copy.raw() && back > wide => false
+        }
+        true
+    }
+    pub fn same(self: &Self, other: &Batch) -> bool {
+        early self.count != other.count || self.used != other.used => false
+        for index in 0..self.count {
+            early self.kind(index) != other.kind(index) => false
+            early order.rank(self.key(index), other.key(index)) != 0 => false
+            early order.rank(self.value(index), other.value(index)) != 0 => false
+        }
+        true
+    }
+    pub fn encode(self: &Self, into: &var [u8], at: usize) -> bool {
+        const need = self.span()
+        early at > into.len() || into.len() - at < need => false
+        let cursor = at
+        for index in 0..self.count {
+            const key = self.key(index)
+            const value = self.value(index)
+            into[cursor] = self.kind(index)
+            seal.write(into, cursor + 1, key.len().as<u64>(), Unit.short.raw())
+            seal.write(into, cursor + Unit.split.raw(), value.len().as<u64>(), Unit.wide.raw())
+            cursor += head
+            paste(into, cursor, key)
+            cursor += key.len()
+            paste(into, cursor, value)
+            cursor += value.len()
+        }
+        cursor == at + need
+    }
+}

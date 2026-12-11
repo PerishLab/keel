@@ -1,0 +1,266 @@
+import keel.{page, place, pool, seal}
+import keel.root.command.{clock, entry, packet, reply, stamp}
+import keel.root.meta
+import keel.root.view.{snapshot, stack}
+import keel.space.epoch
+import keel.tree.{frame, order, wood}
+
+const blank: u8 = 0
+const twist: u64 = 0x9e3779b97f4a7c15
+
+struct Check {
+    status: u8
+    index: usize
+    checked: usize
+}
+
+Check : Copy {}
+
+pub struct Runner {
+    pub root: u64
+    pub epoch: u64
+    pub lsn: u64
+    pub time: u64
+    pub width: usize
+    wire: List<u8>
+}
+
+pub fn open(water: clock.Water, width: usize) -> Option<Runner> {
+    early water.root != meta.none && water.root < meta.slots => Option.none
+    early page.limit(width) == 0 => Option.none
+    Option.some(Runner {
+        root: water.root,
+        epoch: water.epoch,
+        lsn: water.lsn,
+        time: water.time,
+        width,
+        wire: List.filled(1, blank),
+    })
+}
+
+fn absent(tone: u64) -> u8 {
+    early tone == order.Tone.miss.raw() => reply.Status.applied.raw()
+    early tone == order.Tone.pass.raw() => reply.Status.conflict.raw()
+    reply.map(tone)
+}
+
+fn verify(kind: u8, want: &[u8], got: &snapshot.Value) -> u8 {
+    early kind == entry.Kind.absent.raw() => absent(got.tone)
+    early got.tone == order.Tone.miss.raw() => reply.Status.conflict.raw()
+    early got.tone != order.Tone.pass.raw() => reply.map(got.tone)
+    early order.rank(got.slice(), want) == 0 => reply.Status.applied.raw()
+    reply.Status.conflict.raw()
+}
+
+fn empty(item: &packet.Frame) -> Check {
+    let checked: usize = 0
+    for index in 0..item.batch.size() {
+        const kind = item.batch.kind(index)
+        early !need(kind) => continue
+        early kind == entry.Kind.equal.raw() => Check { status: reply.Status.conflict.raw(), index, checked }
+        checked += 1
+    }
+    Check { status: reply.Status.applied.raw(), index: 0, checked }
+}
+
+fn same(want: &[u8], walk: &stack.Walk, tone: u64) -> u8 {
+    early tone == order.Tone.miss.raw() => reply.Status.conflict.raw()
+    early tone != order.Tone.pass.raw() => reply.map(tone)
+    const size = walk.path[stack.Lane.size.raw()].as<usize>()
+    early order.rank(&walk.data[..size], want) == 0 => reply.Status.applied.raw()
+    reply.Status.conflict.raw()
+}
+
+fn need(kind: u8) -> bool {
+    kind == entry.Kind.absent.raw() || kind == entry.Kind.equal.raw()
+}
+
+fn tally(item: &packet.Frame) -> usize {
+    let checked: usize = 0
+    for index in 0..item.batch.size() {
+        early !need(item.batch.kind(index)) => continue
+        checked += 1
+    }
+    checked
+}
+
+fn step(lsn: u64, index: usize) -> u64 {
+    lsn ^ (index.as<u64>() + 1) * twist
+}
+
+fn finish(kind: u8, tone: u64) -> u8 {
+    early tone == order.Tone.pass.raw() => reply.Status.applied.raw()
+    early kind == entry.Kind.erase.raw() && tone == order.Tone.miss.raw() => reply.Status.applied.raw()
+    early kind == entry.Kind.copy.raw() && tone == order.Tone.miss.raw() => reply.Status.conflict.raw()
+    reply.map(tone)
+}
+
+fn pinned(snap: &snapshot.Snapshot, item: &packet.Frame, disk: &var place.Place, ring: &var pool.Pool) -> Check {
+    let checked: usize = 0
+    for index in 0..item.batch.size() {
+        const kind = item.batch.kind(index)
+        early !need(kind) => continue
+        const got = snap.get(item.batch.key(index), ring, disk)
+        const code = verify(kind, item.batch.value(index), &got)
+        early code != reply.Status.applied.raw() => Check { status: code, index, checked }
+        checked += 1
+    }
+    Check { status: reply.Status.applied.raw(), index: 0, checked }
+}
+
+fn direct(water: clock.Water, item: &packet.Frame, disk: &var place.Place, ring: &var pool.Pool) -> Check {
+    early tally(item) == 0 => Check { status: reply.Status.applied.raw(), index: 0, checked: 0 }
+    early water.root == meta.none => empty(item)
+    switch stack.open(water.root, disk.form.page) {
+        Option.none => Check { status: reply.Status.fault.raw(), index: 0, checked: 0 }
+        Option.some(kept) => {
+            let walk = kept
+            let checked: usize = 0
+            for index in 0..item.batch.size() {
+                const kind = item.batch.kind(index)
+                early !need(kind) => continue
+                const tone = stack.find(&var walk, item.batch.key(index), ring, disk)
+                early tone != order.Tone.pass.raw() => Check { status: reply.map(tone), index, checked }
+                const hit = walk.path[stack.Lane.found.raw()]
+                early hit == 0 && kind == entry.Kind.equal.raw() => Check { status: reply.Status.conflict.raw(), index, checked }
+                checked += 1
+                early hit == 0 => continue
+                early kind == entry.Kind.absent.raw() => Check { status: reply.Status.conflict.raw(), index, checked: checked - 1 }
+                const code = same(item.batch.value(index), &walk, walk.value(ring, disk))
+                early code != reply.Status.applied.raw() => Check { status: code, index, checked: checked - 1 }
+            }
+            Check { status: reply.Status.applied.raw(), index: 0, checked }
+        }
+    }
+}
+
+fn copy(raw: &[u8]) -> List<u8> {
+    early raw.len() == 0 => List.filled(1, blank)
+    let out = List.filled(raw.len(), blank)
+    (&var out).copy(raw)
+    out
+}
+
+fn stub() -> frame.Bin {
+    const zero: u64 = 0
+    frame.Bin {
+        body: List.filled(1, blank),
+        peer: List.filled(1, blank),
+        hold: List.filled(1, blank),
+        memo: List.filled(1, blank),
+        path: List.filled(1, zero),
+        root: meta.none,
+    }
+}
+
+fn seat(verb: u64, key: &[u8], value: &[u8], bin: &var frame.Bin) -> u8 {
+    const armed = bin.arm(verb, key, value)
+    early armed != order.Tone.pass.raw() => reply.map(armed)
+    reply.Status.applied.raw()
+}
+
+fn mint(index: usize, item: &packet.Frame, bin: &var frame.Bin) -> u8 {
+    let made = List.filled(stamp.width, blank)
+    item.stamp.mix(step(item.lsn, index), item.batch.value(index), &var made)
+    seat(1, item.batch.key(index), &made, bin)
+}
+
+fn prepare(index: usize, item: &packet.Frame, bin: &var frame.Bin) -> u8 {
+    const kind = item.batch.kind(index)
+    const key = item.batch.key(index)
+    const value = item.batch.value(index)
+    const zero = List.filled(1, blank)
+    early kind == entry.Kind.put.raw() => seat(1, key, value, bin)
+    early kind == entry.Kind.erase.raw() => seat(2, key, &zero[..0], bin)
+    early kind == entry.Kind.derive.raw() => mint(index, item, bin)
+    seat(0, value, &zero[..0], bin)
+}
+
+fn clone(target: &[u8], bin: &var frame.Bin) -> u8 {
+    const zero = List.filled(1, blank)
+    const size = bin.size()
+    early size == 0 => seat(1, target, &zero[..0], bin)
+    let data = List.filled(size, blank)
+    early bin.read(&var data) != size => reply.Status.fault.raw()
+    seat(1, target, &data, bin)
+}
+
+Runner : Self {
+    pub fn water(self: &Self) -> clock.Water {
+        clock.Water { root: self.root, epoch: self.epoch, lsn: self.lsn, time: self.time }
+    }
+    pub fn digest(self: &Self) -> seal.Sum {
+        self.water().digest()
+    }
+    pub fn arm(self: Self, item: &packet.Frame) -> Runner {
+        Runner { wire: item.pack(), ..self }
+    }
+    pub fn load(self: Self, raw: &[u8]) -> Runner {
+        Runner { wire: copy(raw), ..self }
+    }
+    fn cancel(self: &Self, pages: &var epoch.Epoch, status: u8, index: usize) -> reply.Receipt {
+        pages.abort()
+        reply.reject(status, 0, index, self.water())
+    }
+    pub fn execute(self: &var Self, disk: &var place.Place, ring: &var pool.Pool, pages: &var epoch.Epoch) -> reply.Receipt {
+        const water = self.water()
+        const parsed = packet.unpack(&self.wire)
+        early parsed.fault != packet.Fault.none.raw() => reply.reject(reply.Status.decode.raw(), parsed.fault, 0, water)
+        const flaw = water.check(&parsed.frame)
+        early flaw != clock.Fault.none.raw() => reply.reject(reply.guard(flaw), flaw, 0, water)
+        early disk.form.page != ring.form.page || disk.form.page != self.width => reply.reject(reply.Status.bound.raw(), 0, 0, water)
+        early !parsed.frame.fits(self.width) => reply.reject(reply.Status.bound.raw(), 0, 0, water)
+        const checked = switch snapshot.hold(water.root, water.epoch, self.width, pages) {
+            Option.none => direct(water, &parsed.frame, disk, ring)
+            Option.some(held) => {
+                let snap = held
+                const out = pinned(&snap, &parsed.frame, disk, ring)
+                snap.close(pages)
+                out
+            }
+        }
+        early checked.status != reply.Status.applied.raw() => reply.reject(checked.status, 0, checked.index, water)
+        let bin = switch frame.open(self.width) {
+            Option.none => stub()
+            Option.some(built) => built
+        }
+        early bin.path.len() < 512 => reply.reject(reply.Status.fault.raw(), 0, 0, water)
+        const prior = pages.tally().allocated
+        const queued = pages.pending()
+        const next = water.epoch + 1
+        const begun = pages.begin(next)
+        early begun == epoch.Status.busy => reply.reject(reply.Status.busy.raw(), 0, 0, water)
+        early begun != epoch.Status.none => reply.reject(reply.Status.base.raw(), 0, 0, water)
+        bin.turn(water.root, next)
+        let applied: usize = 0
+        for index in 0..parsed.frame.batch.size() {
+            const kind = parsed.frame.batch.kind(index)
+            early need(kind) => continue
+            const armed = prepare(index, &parsed.frame, &var bin)
+            early armed != reply.Status.applied.raw() => self.cancel(pages, armed, index)
+            const first = finish(kind, wood.run(&var bin, disk, ring, pages))
+            early first != reply.Status.applied.raw() => self.cancel(pages, first, index)
+            applied += 1
+            early kind != entry.Kind.copy.raw() => continue
+            const cloned = clone(parsed.frame.batch.key(index), &var bin)
+            early cloned != reply.Status.applied.raw() => self.cancel(pages, cloned, index)
+            const second = finish(entry.Kind.put.raw(), wood.run(&var bin, disk, ring, pages))
+            early second != reply.Status.applied.raw() => self.cancel(pages, second, index)
+        }
+        const committed = pages.commit()
+        early committed != epoch.Status.none => self.cancel(pages, reply.Status.full.raw(), 0)
+        const fresh = water.advance(bin.root, &parsed.frame)
+        self.root = fresh.root
+        self.epoch = fresh.epoch
+        self.lsn = fresh.lsn
+        self.time = fresh.time
+        const now = pages.tally().allocated
+        const ledger = reply.Ledger {
+            allocated: order.pick(now >= prior, now - prior, 0),
+            retired: (pages.pending() - queued).as<u64>(),
+            checked: checked.checked,
+            applied,
+        }
+        reply.done(fresh, ledger)
+    }
+}

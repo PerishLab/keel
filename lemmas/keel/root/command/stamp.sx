@@ -1,0 +1,122 @@
+import keel.seal
+import keel.tree.order
+
+pub const width: usize = 32
+pub const bytes: usize = 72
+pub const zero: [u8; 32] = [0; 32]
+const twist: u64 = 0x9e3779b97f4a7c15
+const blank: u8 = 0
+
+enum Unit: usize {
+    half = 8
+    block = 16
+    seed = 40
+}
+
+Unit : Copy {}
+
+pub struct Stamp {
+    pub time: u64
+    pub actor: [u8; 32]
+    pub seed: [u8; 32]
+}
+
+Stamp : Copy {}
+
+pub fn empty() -> Stamp {
+    Stamp { time: 0, actor: zero, seed: zero }
+}
+
+pub fn make(time: u64, actor: [u8; 32], seed: [u8; 32]) -> Stamp {
+    Stamp { time, actor, seed }
+}
+
+pub fn unpack(raw: &[u8], at: usize) -> Option<Stamp> {
+    early at > raw.len() || raw.len() - at < bytes => Option.none
+    const time = seal.read(raw, at, Unit.half.raw())
+    let actor: [u8; 32] = zero
+    let seed: [u8; 32] = zero
+    for index in 0..width {
+        actor[index] = raw[at + Unit.half.raw() + index]
+        seed[index] = raw[at + Unit.seed.raw() + index]
+    }
+    Option.some(Stamp { time, actor, seed })
+}
+
+fn load(source: &[u8; 32]) -> List<u8> {
+    let out = List.filled(width, blank)
+    for index in 0..width {
+        out[index] = source[index]
+    }
+    out
+}
+
+fn fill(source: &[u8], step: u64, into: &var [u8]) {
+    const block = Unit.block.raw()
+    const half = Unit.half.raw()
+    let tag = List.filled(block, blank)
+    let chunk = List.filled(block, blank)
+    seal.write(&var tag, 0, step, half)
+    const rounds = (into.len() + block - 1) / block
+    for round in 0..rounds {
+        seal.write(&var tag, half, round.as<u64>(), half)
+        const sum = seal.digest(source, &tag)
+        seal.write(&var chunk, 0, sum.main, half)
+        seal.write(&var chunk, half, sum.twin, half)
+        const start = round * block
+        const take = order.least(into.len() - start, block)
+        (&var into[start..start + take]).copy(&chunk[..take])
+    }
+}
+
+Stamp : Self {
+    pub fn same(self: &Self, other: &Stamp) -> bool {
+        early self.time != other.time => false
+        for index in 0..width {
+            early self.actor[index] != other.actor[index] => false
+            early self.seed[index] != other.seed[index] => false
+        }
+        true
+    }
+    pub fn pack(self: &Self, into: &var [u8], at: usize) -> bool {
+        early at > into.len() || into.len() - at < bytes => false
+        seal.write(into, at, self.time, Unit.half.raw())
+        for index in 0..width {
+            into[at + Unit.half.raw() + index] = self.actor[index]
+            into[at + Unit.seed.raw() + index] = self.seed[index]
+        }
+        true
+    }
+    pub fn derive(self: &Self, step: u64) -> u64 {
+        let tag = List.filled(Unit.half.raw(), blank)
+        const source = load(&self.seed)
+        seal.write(&var tag, 0, step, Unit.half.raw())
+        const sum = seal.digest(&source, &tag)
+        sum.main ^ sum.twin
+    }
+    pub fn stream(self: &Self, step: u64, into: &var [u8]) {
+        early into.len() == 0
+        const source = load(&self.seed)
+        fill(&source, step, into)
+    }
+    pub fn mix(self: &Self, step: u64, salt: &[u8], into: &var [u8]) {
+        early into.len() == 0
+        const half = Unit.half.raw()
+        const block = Unit.block.raw()
+        const head = Unit.seed.raw()
+        let lead = List.filled(head, blank)
+        for index in 0..width {
+            lead[index] = self.seed[index]
+        }
+        seal.write(&var lead, width, step, half)
+        const first = seal.digest(&lead, salt)
+        seal.write(&var lead, width, step ^ twist, half)
+        const second = seal.digest(&lead, salt)
+        let mixed = List.filled(width, blank)
+        seal.write(&var mixed, 0, first.main, half)
+        seal.write(&var mixed, half, first.twin, half)
+        seal.write(&var mixed, block, second.main, half)
+        seal.write(&var mixed, block + half, second.twin, half)
+        fill(&mixed, step, into)
+    }
+}
