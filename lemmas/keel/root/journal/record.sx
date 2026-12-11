@@ -1,0 +1,321 @@
+import keel.{page, place, seal, shape, slot}
+import keel.root.command.packet
+import keel.root.{free, meta}
+import keel.root.journal.segment
+import keel.tree.order
+
+pub const magic: u64 = 0x4452434c45454b31
+pub const chunk: u64 = 0x4b48434c45454b31
+pub const version: u64 = 1
+const blank: u8 = 0
+
+pub enum Flag: u16 {
+    grouped = 1
+    final = 2
+}
+
+Flag : Copy {}
+
+pub enum Size: usize {
+    header = 64
+    trailer = 24
+    overhead = 88
+    prefix = 32
+}
+
+Size : Copy {}
+
+enum Unit: usize {
+    short = 2
+    wide = 4
+    word = 8
+}
+
+Unit : Copy {}
+
+enum Lane: usize {
+    magic = 0
+    segment = 8
+    origin = 16
+    part = 24
+    parts = 28
+}
+
+Lane : Copy {}
+
+enum Spot: usize {
+    magic = 0
+    version = 8
+    flags = 10
+    span = 12
+    lsn = 16
+    epoch = 24
+    segment = 32
+    page = 40
+    main = 48
+    twin = 56
+}
+
+Spot : Copy {}
+
+pub struct Meta {
+    pub lsn: u64
+    pub epoch: u64
+    pub segment: u64
+    pub page: u64
+    pub parts: u32
+    pub flags: u16
+}
+
+Meta : Copy {}
+
+pub struct Record {
+    pub meta: Meta
+    pub body: List<u8>
+}
+
+pub struct Loaded {
+    pub status: u8
+    pub torn: bool
+    pub record: Record
+}
+
+pub struct Probe {
+    pub status: u8
+    pub blank: bool
+    pub tail: bool
+    pub lsn: u64
+    pub parts: u32
+    pub origin: u64
+}
+
+Probe : Copy {}
+
+pub fn room(width: usize) -> usize {
+    const cap = page.limit(width)
+    early cap <= Size.prefix.raw() => 0
+    cap - Size.prefix.raw()
+}
+
+pub fn parts(bytes: usize, width: usize) -> u64 {
+    const cap = room(width)
+    early cap == 0 || bytes < packet.minimum => 0
+    const total = bytes + Size.overhead.raw()
+    const count = (total - 1) / cap + 1
+    count.as<u64>()
+}
+
+fn fail(status: u8, torn: bool) -> Loaded {
+    const zero = Meta { lsn: 0, epoch: 0, segment: 0, page: 0, parts: 0, flags: 0 }
+    Loaded { status, torn, record: Record { meta: zero, body: List.filled(1, blank) } }
+}
+
+fn probe(status: u8, blank: bool, tail: bool) -> Probe {
+    Probe { status, blank, tail, lsn: 0, parts: 0, origin: 0 }
+}
+
+Meta : Self {
+    fn build(self: &Self, body: &[u8]) -> List<u8> {
+        const word = Unit.word.raw()
+        const head = Size.header.raw()
+        const total = Size.overhead.raw() + body.len()
+        const stop = head + body.len()
+        const empty = List.filled(1, blank)
+        let stream = List.filled(total, blank)
+        seal.write(&var stream, Spot.magic.raw(), magic, word)
+        seal.write(&var stream, Spot.version.raw(), version, Unit.short.raw())
+        seal.write(&var stream, Spot.flags.raw(), self.flags.as<u64>(), Unit.short.raw())
+        seal.write(&var stream, Spot.span.raw(), body.len().as<u64>(), Unit.wide.raw())
+        seal.write(&var stream, Spot.lsn.raw(), self.lsn, word)
+        seal.write(&var stream, Spot.epoch.raw(), self.epoch, word)
+        seal.write(&var stream, Spot.segment.raw(), self.segment, word)
+        seal.write(&var stream, Spot.page.raw(), self.page, word)
+        const lead = seal.digest(&stream[..Spot.main.raw()], &empty[..0])
+        seal.write(&var stream, Spot.main.raw(), lead.main, word)
+        seal.write(&var stream, Spot.twin.raw(), lead.twin, word)
+        (&var stream[head..stop]).copy(body)
+        const sum = seal.digest(&stream[..head], &stream[head..stop])
+        seal.write(&var stream, stop, sum.main, word)
+        seal.write(&var stream, stop + word, sum.twin, word)
+        seal.write(&var stream, stop + word * 2, sum.main ^ sum.twin ^ magic, word)
+        stream
+    }
+    pub fn encode(self: &Self, body: &[u8], width: usize) -> Option<List<u8>> {
+        const cap = room(width)
+        const need = parts(body.len(), width)
+        early cap == 0 || need == 0 || self.parts.as<u64>() != need => Option.none
+        early self.lsn == 0 || self.segment == 0 => Option.none
+        const stream = self.build(body)
+        let out = List.filled(need.as<usize>() * width, blank)
+        let frame = List.filled(page.limit(width), blank)
+        const word = Unit.word.raw()
+        const wide = Unit.wide.raw()
+        const lead = Size.prefix.raw()
+        for step in 0..need.as<usize>() {
+            const start = step * cap
+            const take = order.least(stream.len() - start, cap)
+            seal.write(&var frame, Lane.magic.raw(), chunk, word)
+            seal.write(&var frame, Lane.segment.raw(), self.segment, word)
+            seal.write(&var frame, Lane.origin.raw(), self.page, word)
+            seal.write(&var frame, Lane.part.raw(), step.as<u64>(), wide)
+            seal.write(&var frame, Lane.parts.raw(), need, wide)
+            (&var frame[lead..lead + take]).copy(&stream[start..start + take])
+            const stamp = page.Stamp {
+                role: page.Role.log,
+                page: self.page + step.as<u64>(),
+                epoch: self.epoch,
+                lsn: self.lsn,
+            }
+            const flaw = page.pack(stamp, &frame[..lead + take], &var out[step * width..(step + 1) * width])
+            early flaw != page.Flaw.none => Option.none
+        }
+        Option.some(out)
+    }
+    pub fn verify(self: &Self, head: segment.Segment, disk: &place.Place) -> u8 {
+        const at = self.page
+        const count = self.parts.as<u64>()
+        early count == 0 || at < head.first() || count > head.stop() - at => segment.Status.bound.raw()
+        for step in 0..count {
+            early !free.clean(at + step, disk) => segment.Status.corrupt.raw()
+        }
+        const width = head.width
+        const start = at.as<usize>() * width
+        const stop = (at + count).as<usize>() * width
+        const loaded = decode(&disk.base[start..stop], at, head)
+        early loaded.status != segment.Status.none.raw() => loaded.status
+        const found = loaded.record.meta
+        early found.lsn != self.lsn || found.epoch != self.epoch => segment.Status.corrupt.raw()
+        early found.parts != self.parts || found.flags != self.flags => segment.Status.corrupt.raw()
+        segment.Status.none.raw()
+    }
+}
+
+pub fn peek(raw: &[u8], expect: u64, head: segment.Segment) -> Probe {
+    early raw.len() != head.width => probe(segment.Status.shape.raw(), false, false)
+    const tail = segment.tail(raw, head.sector)
+    early meta.blank(raw) => probe(segment.Status.empty.raw(), true, true)
+    let item = slot.zero(head.width)
+    const flaw = page.unpack(raw, expect, &var item)
+    early flaw != page.Flaw.none => probe(segment.fail(flaw), false, tail)
+    early item.role != page.Role.log || item.used <= Size.prefix.raw() => probe(segment.Status.corrupt.raw(), false, tail)
+    const body = &raw[page.header..page.header + item.used]
+    const word = Unit.word.raw()
+    const wide = Unit.wide.raw()
+    early seal.read(body, Lane.magic.raw(), word) != chunk => probe(segment.Status.magic.raw(), false, tail)
+    early seal.read(body, Lane.segment.raw(), word) != head.epoch => probe(segment.Status.stray.raw(), false, tail)
+    const origin = seal.read(body, Lane.origin.raw(), word)
+    const part = seal.read(body, Lane.part.raw(), wide)
+    const total = seal.read(body, Lane.parts.raw(), wide)
+    early total == 0 || part >= total => probe(segment.Status.corrupt.raw(), false, tail)
+    early origin > expect || origin + part != expect => probe(segment.Status.stray.raw(), false, tail)
+    early total > head.stop() - origin => probe(segment.Status.bound.raw(), false, tail)
+    Probe { status: segment.Status.none.raw(), blank: false, tail, lsn: item.lsn, parts: total.as<u32>(), origin }
+}
+
+struct Anchor {
+    expect: u64
+    head: segment.Segment
+}
+
+Anchor : Copy {}
+
+Anchor : Self {
+    fn check(self: &Self, stream: &[u8], count: u32) -> Loaded {
+        const word = Unit.word.raw()
+        const front = Size.header.raw()
+        const empty = List.filled(1, blank)
+        early stream.len() < Size.overhead.raw() + packet.minimum => fail(segment.Status.corrupt.raw(), false)
+        early seal.read(stream, Spot.magic.raw(), word) != magic => fail(segment.Status.magic.raw(), false)
+        early seal.read(stream, Spot.version.raw(), Unit.short.raw()) != version => fail(segment.Status.version.raw(), false)
+        const lead = seal.digest(&stream[..Spot.main.raw()], &empty[..0])
+        const alpha = seal.read(stream, Spot.main.raw(), word)
+        const beta = seal.read(stream, Spot.twin.raw(), word)
+        early lead.main != alpha || lead.twin != beta => fail(segment.Status.corrupt.raw(), false)
+        const span = seal.read(stream, Spot.span.raw(), Unit.wide.raw()).as<usize>()
+        early span < packet.minimum || Size.overhead.raw() + span != stream.len() => fail(segment.Status.corrupt.raw(), false)
+        const stop = front + span
+        const sum = seal.digest(&stream[..front], &stream[front..stop])
+        const main = seal.read(stream, stop, word)
+        const twin = seal.read(stream, stop + word, word)
+        const mark = seal.read(stream, stop + word * 2, word)
+        early sum.main != main || sum.twin != twin || mark != (main ^ twin ^ magic) => fail(segment.Status.corrupt.raw(), false)
+        const lsn = seal.read(stream, Spot.lsn.raw(), word)
+        const round = seal.read(stream, Spot.epoch.raw(), word)
+        const epoch = seal.read(stream, Spot.segment.raw(), word)
+        const origin = seal.read(stream, Spot.page.raw(), word)
+        const flags = seal.read(stream, Spot.flags.raw(), Unit.short.raw()).as<u16>()
+        early epoch != self.head.epoch || origin != self.expect || lsn == 0 => fail(segment.Status.stray.raw(), false)
+        let body = List.filled(span, blank)
+        (&var body).copy(&stream[front..stop])
+        const parsed = packet.unpack(&body)
+        early parsed.fault != packet.Fault.none.raw() => fail(segment.Status.decode.raw(), false)
+        early parsed.frame.lsn != lsn || parsed.frame.base + 1 != round => fail(segment.Status.corrupt.raw(), false)
+        const item = Meta { lsn, epoch: round, segment: epoch, page: origin, parts: count, flags }
+        Loaded { status: segment.Status.none.raw(), torn: false, record: Record { meta: item, body } }
+    }
+}
+
+pub fn decode(raw: &[u8], expect: u64, head: segment.Segment) -> Loaded {
+    const width = head.width
+    const cap = room(width)
+    early cap == 0 || raw.len() < width || raw.len() % width != 0 => fail(segment.Status.shape.raw(), false)
+    const count = raw.len() / width
+    let total: usize = 0
+    let lsn: u64 = 0
+    let round: u64 = 0
+    let stream = List.filled(count * cap, blank)
+    for step in 0..count {
+        const slice = &raw[step * width..(step + 1) * width]
+        const key = expect + step.as<u64>()
+        const seen = peek(slice, key, head)
+        early seen.status == segment.Status.empty.raw() => fail(segment.Status.corrupt.raw(), seen.tail)
+        early seen.status != segment.Status.none.raw() => fail(seen.status, seen.tail)
+        early seen.origin != expect || seen.parts.as<usize>() != count => fail(segment.Status.stray.raw(), seen.tail)
+        let item = slot.zero(width)
+        early page.unpack(slice, key, &var item) != page.Flaw.none => fail(segment.Status.corrupt.raw(), seen.tail)
+        const lead = Size.prefix.raw()
+        const take = item.used - lead
+        early step + 1 < count && take != cap => fail(segment.Status.corrupt.raw(), false)
+        lsn = order.pick(step == 0, item.lsn, lsn)
+        round = order.pick(step == 0, item.epoch, round)
+        early item.lsn != lsn || item.epoch != round => fail(segment.Status.corrupt.raw(), false)
+        const from = page.header + Size.prefix.raw()
+        (&var stream[total..total + take]).copy(&slice[from..from + take])
+        total += take
+    }
+    const pin = Anchor { expect, head }
+    const loaded = (&pin).check(&stream[..total], count.as<u32>())
+    early loaded.status != segment.Status.none.raw() => loaded
+    early loaded.record.meta.lsn != lsn || loaded.record.meta.epoch != round => fail(segment.Status.corrupt.raw(), false)
+    loaded
+}
+
+pub fn read(at: u64, head: segment.Segment, disk: &var place.Place) -> Loaded {
+    const width = head.width
+    early disk.form.page != width || at < head.first() || at >= head.stop() => fail(segment.Status.bound.raw(), false)
+    let first = List.filled(width, blank)
+    const fault = disk.read(at.as<usize>() * width, &var first)
+    early fault != shape.Fault.none => fail(segment.lift(fault), false)
+    const seen = peek(&first, at, head)
+    early seen.blank => fail(segment.Status.empty.raw(), false)
+    early seen.status != segment.Status.none.raw() => fail(seen.status, seen.tail)
+    early seen.origin != at => fail(segment.Status.stray.raw(), seen.tail)
+    const count = seen.parts.as<usize>()
+    early count.as<u64>() > head.stop() - at => fail(segment.Status.bound.raw(), false)
+    let raw = List.filled(count * width, blank)
+    (&var raw[..width]).copy(&first)
+    let phase: u64 = 0
+    for step in 1..count {
+        const start = step * width
+        const key = (at + step.as<u64>()).as<usize>()
+        const next = disk.read(key * width, &var raw[start..start + width])
+        early next != shape.Fault.none => fail(segment.lift(next), false)
+        const empty = segment.tail(&raw[start..start + width], head.sector)
+        const rise = order.pick(phase == 0 && empty, 1, phase)
+        phase = order.pick(rise == 1 && !empty, 2, rise)
+    }
+    const out = decode(&raw, at, head)
+    early out.status == segment.Status.none.raw() => out
+    early phase == 2 => fail(out.status, false)
+    fail(out.status, out.torn || phase == 1)
+}

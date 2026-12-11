@@ -1,0 +1,274 @@
+import keel.{place, pool, shape}
+import keel.root.command.{apply, clock, packet}
+import keel.root.{free, meta}
+import keel.root.journal.{batch, record, segment}
+import keel.space.epoch
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+pub struct Store {
+    pub disk: place.Place
+    pub ring: pool.Pool
+    pub pages: epoch.Epoch
+}
+
+pub struct Writer {
+    pub head: segment.Segment
+    pub water: clock.Water
+    pub cursor: u64
+    pub rounds: usize
+    pub records: usize
+}
+
+struct Tally {
+    applied: usize
+    failed: usize
+    water: clock.Water
+}
+
+Tally : Copy {}
+
+struct Draft {
+    tally: Tally
+    frames: batch.Batch
+    state: List<u8>
+    pages: epoch.Epoch
+}
+
+struct Tried {
+    code: u8
+    runner: apply.Runner
+    wire: List<u8>
+}
+
+pub fn open(head: segment.Segment, water: clock.Water, cursor: u64) -> Option<Writer> {
+    early !shape.page(head.width) || head.epoch == 0 => Option.none
+    early cursor < head.first() || cursor > head.stop() => Option.none
+    early water.lsn < head.base => Option.none
+    early water.root != meta.none && water.root < meta.slots => Option.none
+    Option.some(Writer { head, water, cursor, rounds: 0, records: 0 })
+}
+
+pub fn create(cursor: u64, head: segment.Segment, water: clock.Water, log: &var place.Place) -> Option<Writer> {
+    early cursor != head.first() || water.lsn != head.base => Option.none
+    early (&head).format(log) != segment.Status.none.raw() => Option.none
+    open(head, water, head.first())
+}
+
+fn flag(step: usize, total: usize) -> u16 {
+    early total <= 1 => 0
+    early step + 1 == total => record.Flag.grouped.raw() | record.Flag.final.raw()
+    record.Flag.grouped.raw()
+}
+
+fn attempt(raw: &[u8], runner: apply.Runner, store: &var Store, clone: &var epoch.Epoch) -> Tried {
+    const empty = List.filled(1, blank)
+    switch batch.bind(raw, runner.lsn + 1, runner.epoch) {
+        Option.none => Tried { code: segment.Status.decode.raw(), runner, wire: empty }
+        Option.some(wire) => {
+            let live = runner.load(&wire)
+            const got = live.execute(&var store.disk, &var store.ring, clone)
+            Tried { code: batch.map(got.status), runner: live, wire }
+        }
+    }
+}
+
+fn keep(wire: &[u8], pass: bool, frames: batch.Batch) -> batch.Batch {
+    early !pass => frames
+    switch frames.raw(wire) {
+        Option.none => batch.open()
+        Option.some(built) => built
+    }
+}
+
+fn roll(group: &batch.Batch, seed: apply.Runner, store: &var Store, built: epoch.Epoch) -> Draft {
+    let runner = seed
+    let clone = built
+    let frames = batch.open()
+    let state = List.filled(group.size(), segment.Status.none.raw())
+    let applied: usize = 0
+    let failed: usize = 0
+    for index in 0..group.size() {
+        const tried = attempt(group.slice(index), runner, store, &var clone)
+        state[index] = tried.code
+        const pass = tried.code == segment.Status.none.raw()
+        applied += order.pick(pass, 1, 0).as<usize>()
+        failed += order.pick(pass, 0, 1).as<usize>()
+        frames = keep(&tried.wire, pass, frames)
+        runner = tried.runner
+    }
+    const tally = Tally { applied, failed, water: runner.water() }
+    Draft { tally, frames, state, pages: clone }
+}
+
+fn measure(width: usize, frames: &batch.Batch) -> u64 {
+    let pages: u64 = 0
+    for step in 0..frames.size() {
+        const need = record.parts(frames.slice(step).len(), width)
+        early need == 0 => 0
+        pages += need
+    }
+    pages
+}
+
+fn pour(start: u64, encoded: &[u8], log: &var place.Place) -> u8 {
+    const width = log.form.page
+    const count = encoded.len() / width
+    for step in 0..count {
+        const offset = (start + step.as<u64>()).as<usize>() * width
+        const fault = log.write(offset, &encoded[step * width..(step + 1) * width])
+        early fault != shape.Fault.none => segment.lift(fault)
+    }
+    segment.Status.none.raw()
+}
+
+fn write(wire: &[u8], item: record.Meta, log: &var place.Place) -> u8 {
+    switch (&item).encode(wire, log.form.page) {
+        Option.none => segment.Status.fault.raw()
+        Option.some(encoded) => pour(item.page, &encoded, log)
+    }
+}
+
+fn unwind(status: u8, span: segment.Span, log: &var place.Place) -> u8 {
+    span.clear(log)
+    status
+}
+
+fn marks(state: &[u8], first: u64) -> List<u64> {
+    let out = List.filled(state.len(), zero)
+    let next = first
+    for index in 0..state.len() {
+        const pass = state[index] == segment.Status.none.raw()
+        out[index] = order.pick(pass, next, zero)
+        next += order.pick(pass, 1, 0)
+    }
+    out
+}
+
+Store : Self {
+    fn ready(self: &var Self, next: u64) -> u8 {
+        const begun = (&var self.pages).begin(next)
+        early begun == epoch.Status.busy => segment.Status.busy.raw()
+        early begun != epoch.Status.none => segment.Status.stale.raw()
+        (&var self.pages).abort()
+        segment.Status.none.raw()
+    }
+}
+
+Draft : Self {
+    fn empty(self: Self, water: clock.Water, count: usize) -> batch.Report {
+        const summary = batch.Summary {
+            status: self.state[0],
+            applied: 0,
+            failed: self.tally.failed,
+            head: 0,
+            tail: 0,
+            sync: 0,
+        }
+        batch.Report { summary, water, state: self.state, marks: List.filled(count, zero) }
+    }
+}
+
+Writer : Self {
+    fn trial(self: &Self, group: &batch.Batch, store: &var Store) -> Option<Draft> {
+        const clone = store.pages.clone()?
+        const seed = apply.open(self.water, store.disk.form.page)?
+        Option.some(roll(group, seed, store, clone))
+    }
+    fn stamp(self: &Self, staged: &Draft, step: usize, at: u64) -> record.Meta {
+        const wire = staged.frames.slice(step)
+        const need = record.parts(wire.len(), self.head.width)
+        record.Meta {
+            lsn: self.water.lsn + 1 + step.as<u64>(),
+            epoch: self.water.epoch + 1 + step.as<u64>(),
+            segment: self.head.epoch,
+            page: at,
+            parts: need.as<u32>(),
+            flags: flag(step, staged.tally.applied),
+        }
+    }
+    fn flush(self: &Self, staged: &Draft, log: &var place.Place) -> u8 {
+        let at = self.cursor
+        for step in 0..staged.tally.applied {
+            const item = self.stamp(staged, step, at)
+            const wrote = write(staged.frames.slice(step), item, log)
+            early wrote != segment.Status.none.raw() => wrote
+            at += item.parts.as<u64>()
+        }
+        const total = at - self.cursor
+        for step in 0..total {
+            early free.clean(self.cursor + step, log) => segment.Status.corrupt.raw()
+        }
+        const done = log.sync()
+        early done != shape.Fault.none => segment.lift(done)
+        let spot = self.cursor
+        for step in 0..staged.tally.applied {
+            const item = self.stamp(staged, step, spot)
+            const check = (&item).verify(self.head, log)
+            early check != segment.Status.none.raw() => check
+            spot += item.parts.as<u64>()
+        }
+        segment.Status.none.raw()
+    }
+    fn finish(self: &var Self, staged: Draft, pages: u64, target: &var epoch.Epoch) -> batch.Report {
+        const tally = staged.tally
+        const first = self.water.lsn + 1
+        const last = self.water.lsn + tally.applied.as<u64>()
+        self.water.root = tally.water.root
+        self.water.epoch = tally.water.epoch
+        self.water.lsn = tally.water.lsn
+        self.water.time = tally.water.time
+        self.cursor += pages
+        self.rounds += 1
+        self.records += tally.applied
+        const list = marks(&staged.state, first)
+        let state = List.filled(staged.state.len(), blank)
+        (&var state).copy(&staged.state)
+        *target = staged.pages
+        const summary = batch.Summary {
+            status: segment.Status.none.raw(),
+            applied: tally.applied,
+            failed: tally.failed,
+            head: first,
+            tail: last,
+            sync: 1,
+        }
+        batch.Report { summary, water: tally.water, state, marks: list }
+    }
+    fn deliver(self: &var Self, log: &var place.Place, staged: Draft, store: &var Store) -> batch.Report {
+        const count = staged.state.len()
+        early staged.tally.applied == 0 => staged.empty(self.water, count)
+        const pages = measure(log.form.page, &staged.frames)
+        early pages == 0 => batch.reject(segment.Status.bound.raw(), self.water, count)
+        early pages > self.head.stop() - self.cursor => batch.reject(segment.Status.full.raw(), self.water, count)
+        const synced = self.flush(&staged, log)
+        const span = segment.Span { anchor: self.cursor, pages }
+        early synced != segment.Status.none.raw() => batch.reject(unwind(synced, span, log), self.water, count)
+        self.finish(staged, pages, &var store.pages)
+    }
+    pub fn commit(self: &var Self, log: &var place.Place, group: &batch.Batch, store: &var Store) -> batch.Report {
+        const count = group.size()
+        early count == 0 => batch.reject(segment.Status.empty.raw(), self.water, 0)
+        early count > batch.limit => batch.reject(segment.Status.full.raw(), self.water, count)
+        early self.head.valid(log.form) != segment.Status.none.raw() => batch.reject(segment.Status.shape.raw(), self.water, count)
+        early store.disk.form.page != store.ring.form.page => batch.reject(segment.Status.shape.raw(), self.water, count)
+        early !shape.page(store.disk.form.page) => batch.reject(segment.Status.bound.raw(), self.water, count)
+        early self.cursor < self.head.first() || self.cursor > self.head.stop() => batch.reject(segment.Status.bound.raw(), self.water, count)
+        early self.water.epoch == meta.none => batch.reject(segment.Status.bound.raw(), self.water, count)
+        early self.water.root != meta.none && self.water.root < meta.slots => batch.reject(segment.Status.bound.raw(), self.water, count)
+        const guard = store.ready(self.water.epoch + 1)
+        early guard != segment.Status.none.raw() => batch.reject(guard, self.water, count)
+        switch self.trial(group, store) {
+            Option.none => batch.reject(segment.Status.fault.raw(), self.water, count)
+            Option.some(staged) => self.deliver(log, staged, store)
+        }
+    }
+    pub fn push(self: &var Self, log: &var place.Place, item: &packet.Frame, store: &var Store) -> batch.Report {
+        switch batch.open().frame(item) {
+            Option.none => batch.reject(segment.Status.fault.raw(), self.water, 1)
+            Option.some(group) => self.commit(log, &group, store)
+        }
+    }
+}

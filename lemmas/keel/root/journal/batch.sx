@@ -1,0 +1,208 @@
+import keel.root.command.{clock, entry, packet, reply, stamp}
+import keel.root.journal.segment
+import keel.seal
+import keel.tree.order
+
+pub const limit: usize = 256
+const blank: u8 = 0
+const zero: u64 = 0
+
+enum Unit: usize {
+    pair = 2
+    wide = 4
+    word = 8
+    initial = 16
+    floor = 256
+}
+
+Unit : Copy {}
+
+enum Spot: usize {
+    magic = 0
+    version = 8
+    count = 10
+    span = 12
+    lsn = 16
+    base = 24
+    stamp = 32
+}
+
+Spot : Copy {}
+
+struct Need {
+    table: usize
+    bytes: usize
+}
+
+Need : Copy {}
+
+pub struct Batch {
+    count: usize
+    used: usize
+    table: List<u64>
+    bytes: List<u8>
+}
+
+pub struct Summary {
+    pub status: u8
+    pub applied: usize
+    pub failed: usize
+    pub head: u64
+    pub tail: u64
+    pub sync: usize
+}
+
+Summary : Copy {}
+
+pub struct Report {
+    pub summary: Summary
+    pub water: clock.Water
+    pub state: List<u8>
+    pub marks: List<u64>
+}
+
+pub fn open() -> Batch {
+    Batch {
+        count: 0,
+        used: 0,
+        table: List.filled(Unit.initial.raw() * Unit.pair.raw(), zero),
+        bytes: List.filled(Unit.floor.raw(), blank),
+    }
+}
+
+pub fn encode(mark: stamp.Stamp, list: &entry.Batch) -> List<u8> {
+    const word = Unit.word.raw()
+    const pair = Unit.pair.raw()
+    const wide = Unit.wide.raw()
+    const span = list.span()
+    const total = packet.minimum + span
+    const stop = packet.header + span
+    let out = List.filled(total, blank)
+    seal.write(&var out, Spot.magic.raw(), packet.magic, word)
+    seal.write(&var out, Spot.version.raw(), packet.version, pair)
+    seal.write(&var out, Spot.count.raw(), list.size().as<u64>(), pair)
+    seal.write(&var out, Spot.span.raw(), span.as<u64>(), wide)
+    seal.write(&var out, Spot.lsn.raw(), 0, word)
+    seal.write(&var out, Spot.base.raw(), 0, word)
+    mark.pack(&var out, Spot.stamp.raw())
+    list.encode(&var out, packet.header)
+    const sum = seal.digest(&out[..packet.header], &out[packet.header..stop])
+    seal.write(&var out, stop, sum.main, word)
+    seal.write(&var out, stop + word, sum.twin, word)
+    out
+}
+
+pub fn bind(raw: &[u8], lsn: u64, base: u64) -> Option<List<u8>> {
+    const parsed = packet.unpack(raw)
+    early parsed.fault != packet.Fault.none.raw() => Option.none
+    const word = Unit.word.raw()
+    const stop = raw.len() - packet.trailer
+    let out = List.filled(raw.len(), blank)
+    (&var out).copy(raw)
+    seal.write(&var out, Spot.lsn.raw(), lsn, word)
+    seal.write(&var out, Spot.base.raw(), base, word)
+    const sum = seal.digest(&out[..packet.header], &out[packet.header..stop])
+    seal.write(&var out, stop, sum.main, word)
+    seal.write(&var out, stop + word, sum.twin, word)
+    Option.some(out)
+}
+
+pub fn map(code: u8) -> u8 {
+    early code == reply.Status.applied.raw() => segment.Status.none.raw()
+    early code == reply.Status.decode.raw() => segment.Status.decode.raw()
+    early code == reply.Status.time.raw() => segment.Status.time.raw()
+    early code == reply.Status.lsn.raw() => segment.Status.order.raw()
+    early code == reply.Status.base.raw() => segment.Status.stale.raw()
+    early code == reply.Status.bound.raw() => segment.Status.bound.raw()
+    early code == reply.Status.conflict.raw() => segment.Status.conflict.raw()
+    early code == reply.Status.full.raw() => segment.Status.full.raw()
+    early code == reply.Status.busy.raw() => segment.Status.busy.raw()
+    segment.Status.fault.raw()
+}
+
+pub fn reject(status: u8, water: clock.Water, count: usize) -> Report {
+    const size = order.pick(count == 0, 1, count.as<u64>()).as<usize>()
+    let state = List.filled(size, status)
+    let marks = List.filled(size, zero)
+    const summary = Summary {
+        status,
+        applied: 0,
+        failed: count,
+        head: 0,
+        tail: 0,
+        sync: 0,
+    }
+    Report { summary, water, state, marks }
+}
+
+Batch : Self {
+    fn grow(self: &Self, need: Need) -> Batch {
+        const used = self.count * Unit.pair.raw()
+        let width = self.table.len()
+        loop {
+            early width >= need.table => break
+            width = width * 2
+        }
+        let table = List.filled(width, zero)
+        for index in 0..used {
+            table[index] = self.table[index]
+        }
+        let room = self.bytes.len()
+        loop {
+            early room >= need.bytes => break
+            room = room * 2
+        }
+        let bytes = List.filled(room, blank)
+        (&var bytes[..self.used]).copy(&self.bytes[..self.used])
+        Batch { count: self.count, used: self.used, table, bytes }
+    }
+    fn fit(self: Self, need: Need) -> Batch {
+        const full = need.table > self.table.len() || need.bytes > self.bytes.len()
+        early !full => self
+        self.grow(need)
+    }
+    pub fn raw(self: Self, data: &[u8]) -> Option<Batch> {
+        early self.count >= limit || data.len() == 0 => Option.none
+        const pair = Unit.pair.raw()
+        const need = Need { table: (self.count + 1) * pair, bytes: self.used + data.len() }
+        let out = self.fit(need)
+        const start = out.used
+        const stop = start + data.len()
+        (&var out.bytes[start..stop]).copy(data)
+        const slot = out.count * pair
+        out.table[slot] = start.as<u64>()
+        out.table[slot + 1] = data.len().as<u64>()
+        out.count += 1
+        out.used = stop
+        Option.some(out)
+    }
+    pub fn frame(self: Self, item: &packet.Frame) -> Option<Batch> {
+        const packed = item.pack()
+        self.raw(&packed)
+    }
+    pub fn push(self: Self, mark: stamp.Stamp, list: &entry.Batch) -> Option<Batch> {
+        const packed = encode(mark, list)
+        self.raw(&packed)
+    }
+    pub fn size(self: &Self) -> usize {
+        self.count
+    }
+    pub fn slice(self: &Self, index: usize) -> &[u8] {
+        const slot = index * Unit.pair.raw()
+        const start = self.table[slot].as<usize>()
+        const size = self.table[slot + 1].as<usize>()
+        &self.bytes[start..start + size]
+    }
+}
+
+Report : Self {
+    pub fn pass(self: &Self) -> bool {
+        self.summary.status == segment.Status.none.raw()
+    }
+    pub fn code(self: &Self, index: usize) -> u8 {
+        self.state[index]
+    }
+    pub fn lsn(self: &Self, index: usize) -> u64 {
+        self.marks[index]
+    }
+}
