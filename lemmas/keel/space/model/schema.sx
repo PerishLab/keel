@@ -89,24 +89,19 @@ fn match(left: field.Field, right: field.Field) -> bool {
 
 Schema : Self {
     fn base(self: &Self, table: u16) -> Option<usize> {
-        const step = Meta.wide.raw()
-        const total = self.tables[Meta.tables.raw()].as<usize>()
-        for index in 0..total {
-            const at = step + index * step
+        for index in 0..self.tables[Meta.tables.raw()].as<usize>() {
+            const at = (index + 1) * Meta.wide.raw()
             early self.tables[at].as<u16>() == table => Option.some(at)
         }
         Option.none
     }
-    fn equal(self: &Self, start: usize, size: usize, text: &[u8]) -> bool {
-        order.rank(&self.names[start..start + size], text) == 0
-    }
     fn hit(self: &Self, table: u16, index: usize, text: &[u8]) -> bool {
         const step = Meta.wide.raw()
         const at = order.pick(table == 0, (step + index * step).as<u64>(), (index * step).as<u64>()).as<usize>()
-        early table == 0 => self.equal(self.tables[at + 1].as<usize>(), self.tables[at + 2].as<usize>(), text)
+        early table == 0 => order.rank(&self.names[self.tables[at + 1].as<usize>()..self.tables[at + 1].as<usize>() + self.tables[at + 2].as<usize>()], text) == 0
         early self.specs[at].as<u16>() != table => false
         const pack = self.specs[at + Meta.slots.raw()]
-        self.equal((pack >> shift).as<usize>(), (pack & mask).as<usize>(), text)
+        order.rank(&self.names[(pack >> shift).as<usize>()..(pack >> shift).as<usize>() + (pack & mask).as<usize>()], text) == 0
     }
     fn scan(self: &Self, table: u16, text: &[u8]) -> bool {
         const total = order.pick(table == 0, self.tables[Meta.tables.raw()], self.tables[Meta.fields.raw()]).as<usize>()
@@ -114,10 +109,6 @@ Schema : Self {
             early self.hit(table, index, text) => true
         }
         false
-    }
-    fn fresh(self: &Self, code: u16, slice: &[u8]) -> bool {
-        early code == 0 || slice.len() == 0 => false
-        field.legal(slice) && !self.has(code) && !self.scan(0, slice)
     }
     fn save(self: Self, text: &[u8]) -> Schema {
         let out = self
@@ -138,8 +129,11 @@ Schema : Self {
     }
     pub fn resource(self: Self, code: u16, name: Text) -> Option<Schema> {
         const label = field.text(name)
-        const slice = label.slice()
-        early !self.fresh(code, slice) => Option.none
+        self.define(code, label.slice())
+    }
+    pub fn define(self: Self, code: u16, slice: &[u8]) -> Option<Schema> {
+        early code == 0 || slice.len() == 0 || !field.legal(slice) => Option.none
+        early self.has(code) || self.scan(0, slice) => Option.none
         const start = self.tables[Meta.names.raw()]
         let out = self.save(slice)
         const count = out.tables[Meta.tables.raw()].as<usize>()
@@ -149,9 +143,11 @@ Schema : Self {
         Option.some(out)
     }
     pub fn field(self: Self, table: u16, name: Text, spec: field.Spec) -> Option<Schema> {
-        const row = self.base(table)?
         const label = field.text(name)
-        const slice = label.slice()
+        self.member(table, label.slice(), spec)
+    }
+    pub fn member(self: Self, table: u16, slice: &[u8], spec: field.Spec) -> Option<Schema> {
+        const row = self.base(table)?
         early slice.len() == 0 || !field.legal(slice) => Option.none
         early !field.check(spec) || self.scan(table, slice) => Option.none
         const slot = self.tables[row + Meta.indexes.raw()].as<usize>()
@@ -218,35 +214,25 @@ Schema : Self {
     pub fn claims(self: &Self, name: Text) -> bool {
         const label = field.text(name)
         for spot in 0..self.tables[Meta.tables.raw()].as<usize>() {
-            const at = (spot + 1) * Meta.wide.raw()
-            early self.scan(self.tables[at].as<u16>(), label.slice()) => true
+            early self.scan(self.tables[(spot + 1) * Meta.wide.raw()].as<u16>(), label.slice()) => true
         }
         false
     }
     pub fn digest(self: &Self) -> seal.Sum {
-        const names = self.tables[Meta.names.raw()].as<usize>()
-        const start = seal.digest(&self.names[..names], &self.names[..0])
-        const first = seal.words(start, &self.tables)
-        const second = seal.words(first, &self.specs)
-        const third = seal.words(second, &self.marks)
-        const fourth = seal.words(third, &self.links)
-        seal.words(fourth, &self.slots)
+        const start = seal.digest(&self.names[..self.tables[Meta.names.raw()].as<usize>()], &self.names[..0])
+        seal.words(seal.words(seal.words(seal.words(seal.words(start, &self.tables), &self.specs), &self.marks), &self.links), &self.slots)
     }
     pub fn valid(self: &Self) -> bool {
-        const step = Meta.wide.raw()
         const total = self.tables[Meta.tables.raw()].as<usize>()
         early total == 0 => false
         for index in 0..total {
-            const at = step + index * step
+            const at = (index + 1) * Meta.wide.raw()
             early self.tables[at + Meta.indexes.raw()] == 0 || self.tables[at + Meta.slots.raw()] == 0 => false
         }
         true
     }
     pub fn has(self: &Self, table: u16) -> bool {
-        switch self.base(table) {
-            Option.none => false
-            Option.some(at) => at > 0
-        }
+        self.meta(table, Meta.fields.raw()) > 0
     }
     pub fn count(self: &Self, table: u16) -> usize {
         self.meta(table, Meta.indexes.raw())
@@ -260,14 +246,29 @@ Schema : Self {
             Option.some(at) => self.tables[at + lane].as<usize>()
         }
     }
-    pub fn column(self: &Self, table: u16, slot: usize) -> Option<field.Field> {
-        const step = Meta.wide.raw()
+    pub fn table(self: &Self, spot: usize) -> Option<u16> {
+        early spot >= self.stats().tables => Option.none
+        Option.some(self.tables[(spot + 1) * Meta.wide.raw()].as<u16>())
+    }
+    pub fn title(self: &Self, table: u16) -> Option<&[u8]> {
+        const at = self.base(table)?
+        const start = self.tables[at + Meta.names.raw()].as<usize>()
+        Option.some(&self.names[start..start + self.tables[at + Meta.fields.raw()].as<usize>()])
+    }
+    fn locate(self: &Self, table: u16, slot: usize) -> Option<usize> {
         for index in 0..self.tables[Meta.fields.raw()].as<usize>() {
-            const at = index * step
-            const good = self.specs[at].as<u16>() == table && self.specs[at + Meta.names.raw()].as<usize>() == slot
-            early good => Option.some(field.Field { kind: self.specs[at + Meta.fields.raw()].as<u8>(), optional: self.specs[at + Meta.indexes.raw()] != 0, width: self.specs[at + Meta.links.raw()].as<usize>(), slot })
+            const at = index * Meta.wide.raw()
+            early self.specs[at].as<u16>() == table && self.specs[at + Meta.names.raw()].as<usize>() == slot => Option.some(at)
         }
         Option.none
+    }
+    pub fn column(self: &Self, table: u16, slot: usize) -> Option<field.Field> {
+        const at = self.locate(table, slot)?
+        Option.some(field.Field { kind: self.specs[at + Meta.fields.raw()].as<u8>(), optional: self.specs[at + Meta.indexes.raw()] != 0, width: self.specs[at + Meta.links.raw()].as<usize>(), slot })
+    }
+    pub fn label(self: &Self, table: u16, slot: usize) -> Option<&[u8]> {
+        const pack = self.specs[self.locate(table, slot)? + Meta.slots.raw()]
+        Option.some(&self.names[(pack >> shift).as<usize>()..(pack >> shift).as<usize>() + (pack & mask).as<usize>()])
     }
     pub fn key(self: &Self, table: u16, spot: usize) -> Option<usize> {
         const at = self.base(table)?
@@ -275,12 +276,9 @@ Schema : Self {
         Option.some(self.slots[self.tables[at + Meta.links.raw()].as<usize>() + spot].as<usize>())
     }
     pub fn pinned(self: &Self, table: u16, slot: usize) -> bool {
+        const start = self.meta(table, Meta.links.raw())
         for index in 0..self.keys(table) {
-            const column = switch self.key(table, index) {
-                Option.none => tuple.limit
-                Option.some(spot) => spot
-            }
-            early column == slot => true
+            early self.slots[start + index].as<usize>() == slot => true
         }
         false
     }

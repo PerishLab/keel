@@ -1,0 +1,161 @@
+import keel.seal
+import keel.space.model.{field, key, tuple}
+
+const blank: u8 = 0
+const zero: u64 = 0
+
+enum Meta: usize {
+    pinned = 0
+    main = 1
+    twin = 2
+    epoch = 3
+    count = 4
+    bytes = 5
+    slots = 6
+    floor = 64
+}
+
+Meta : Copy {}
+
+enum Lane: usize {
+    kind = 0
+    first = 1
+    alpha = 2
+    second = 3
+    beta = 4
+    third = 5
+    gamma = 6
+    value = 7
+    stride = 8
+}
+
+Lane : Copy {}
+
+pub enum Kind: u8 {
+    table = 1
+    field = 2
+    fill = 3
+}
+
+Kind : Copy {}
+
+pub struct Plan {
+    meta: List<u64>
+    rules: List<u64>
+    names: List<u8>
+    values: tuple.Tuple
+}
+
+pub fn open() -> Plan {
+    const room = Meta.floor.raw()
+    Plan { meta: List.filled(Meta.slots.raw(), zero), rules: List.filled(room, zero), names: List.filled(room, blank), values: tuple.open() }
+}
+
+fn valid(raw: &[u8]) -> bool {
+    raw.len() > 0 && field.legal(raw)
+}
+
+Plan : Self {
+    fn save(self: Self, text: &[u8]) -> Plan {
+        let out = self
+        const used = out.meta[Meta.bytes.raw()].as<usize>()
+        out.names = key.widen(&out.names, key.Span { need: used + text.len(), used })
+        out.meta[Meta.bytes.raw()] = key.paste(&var out.names, used, text).as<u64>()
+        out
+    }
+    fn push(self: Self, row: &[u64]) -> Plan {
+        let out = self
+        const count = out.meta[Meta.count.raw()].as<usize>()
+        out.rules = key.store(&out.rules, count * Lane.stride.raw(), row)
+        out.meta[Meta.count.raw()] = (count + 1).as<u64>()
+        out
+    }
+    pub fn from(self: Self, prior: seal.Sum) -> Plan {
+        let out = self
+        out.meta[Meta.pinned.raw()] = 1
+        out.meta[Meta.main.raw()] = prior.main
+        out.meta[Meta.twin.raw()] = prior.twin
+        out
+    }
+    pub fn epoch(self: Self, value: u64) -> Plan {
+        let out = self
+        out.meta[Meta.epoch.raw()] = value
+        out
+    }
+    pub fn rename(self: Self, old: Text, next: Text) -> Option<Plan> {
+        const first = field.text(old)
+        const second = field.text(next)
+        early !valid(first.slice()) || !valid(second.slice()) => Option.none
+        const start = self.meta[Meta.bytes.raw()]
+        let out = self.save(first.slice())
+        const middle = out.meta[Meta.bytes.raw()]
+        out = out.save(second.slice())
+        const row: [u64; 8] = [Kind.table.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), 0, 0, 0]
+        Option.some(out.push(&row))
+    }
+    pub fn column(self: Self, table: Text, old: Text, next: Text) -> Option<Plan> {
+        const first = field.text(table)
+        const second = field.text(old)
+        const third = field.text(next)
+        early !valid(first.slice()) || !valid(second.slice()) || !valid(third.slice()) => Option.none
+        const start = self.meta[Meta.bytes.raw()]
+        let out = self.save(first.slice())
+        const middle = out.meta[Meta.bytes.raw()]
+        out = out.save(second.slice())
+        const last = out.meta[Meta.bytes.raw()]
+        out = out.save(third.slice())
+        const row: [u64; 8] = [Kind.field.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), last, third.slice().len().as<u64>(), 0]
+        Option.some(out.push(&row))
+    }
+    pub fn fill(self: Self, table: Text, name: Text, value: field.Value) -> Option<Plan> {
+        const first = field.text(table)
+        const second = field.text(name)
+        early !valid(first.slice()) || !valid(second.slice()) => Option.none
+        const slot = self.values.size()
+        const next = self.values.push(value)?
+        let out = Plan { values: next, ..self }
+        const start = out.meta[Meta.bytes.raw()]
+        out = out.save(first.slice())
+        const middle = out.meta[Meta.bytes.raw()]
+        out = out.save(second.slice())
+        const row: [u64; 8] = [Kind.fill.raw().as<u64>(), start, first.slice().len().as<u64>(), middle, second.slice().len().as<u64>(), 0, 0, slot.as<u64>()]
+        Option.some(out.push(&row))
+    }
+    pub fn pinned(self: &Self) -> bool {
+        self.meta[Meta.pinned.raw()] != 0
+    }
+    pub fn prior(self: &Self) -> seal.Sum {
+        seal.Sum { main: self.meta[Meta.main.raw()], twin: self.meta[Meta.twin.raw()] }
+    }
+    pub fn expected(self: &Self) -> u64 {
+        self.meta[Meta.epoch.raw()]
+    }
+    pub fn count(self: &Self) -> usize {
+        self.meta[Meta.count.raw()].as<usize>()
+    }
+    pub fn kind(self: &Self, spot: usize) -> u8 {
+        early spot >= self.count() => 0
+        self.rules[spot * Lane.stride.raw() + Lane.kind.raw()].as<u8>()
+    }
+    fn slice(self: &Self, spot: usize, offset: usize, size: usize) -> &[u8] {
+        early spot >= self.count() => &self.names[..0]
+        const at = spot * Lane.stride.raw()
+        const start = self.rules[at + offset].as<usize>()
+        const span = self.rules[at + size].as<usize>()
+        &self.names[start..start + span]
+    }
+    pub fn first(self: &Self, spot: usize) -> &[u8] {
+        self.slice(spot, Lane.first.raw(), Lane.alpha.raw())
+    }
+    pub fn second(self: &Self, spot: usize) -> &[u8] {
+        self.slice(spot, Lane.second.raw(), Lane.beta.raw())
+    }
+    pub fn third(self: &Self, spot: usize) -> &[u8] {
+        self.slice(spot, Lane.third.raw(), Lane.gamma.raw())
+    }
+    pub fn value(self: &Self, spot: usize) -> Option<field.Value> {
+        early spot >= self.count() || self.kind(spot) != Kind.fill.raw() => Option.none
+        const slot = self.rules[spot * Lane.stride.raw() + Lane.value.raw()].as<usize>()
+        self.values.at(slot)
+    }
+}

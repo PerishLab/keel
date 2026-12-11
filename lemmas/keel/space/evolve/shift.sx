@@ -1,0 +1,279 @@
+import keel.root.command.entry
+import keel.root.engine.kernel
+import keel.root.gate.{control, scope}
+import keel.root.view.{prefix, snapshot}
+import keel.space.evolve.{map, plan}
+import keel.space.model.{field, index, key, link, record, schema}
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+const floor: usize = 64
+
+enum Size: usize {
+    pair = 2
+    lead = 3
+    head = 4
+    wide = 5
+    tail = 7
+}
+
+Size : Copy {}
+
+pub struct Seen {
+    count: usize
+    used: usize
+    spans: List<u64>
+    bytes: List<u8>
+}
+
+pub struct Stage {
+    pub status: u8
+    pub rows: u64
+    pub drops: entry.Batch
+    pub puts: entry.Batch
+    seen: Seen
+}
+
+pub struct Frame {
+    pub full: List<u8>
+    pub body: List<u8>
+    pub size: usize
+}
+
+pub struct Source {
+    pub pair: map.Table
+    pub count: usize
+    pub prior: record.Record
+}
+
+pub struct Row {
+    pub pair: map.Table
+    pub taken: bool
+    pub lead: List<u8>
+    pub primary: List<u8>
+    pub record: record.Record
+}
+
+pub struct Probe {
+    pub target: u16
+    pub lead: List<u8>
+    pub primary: List<u8>
+    pub out: link.Out
+}
+
+pub fn empty() -> Seen {
+    Seen { count: 0, used: 0, spans: List.filled(floor, zero), bytes: List.filled(floor, blank) }
+}
+
+pub fn open() -> Stage {
+    Stage { status: field.Status.none.raw(), rows: 0, drops: entry.open(), puts: entry.open(), seen: empty() }
+}
+
+pub fn fail(status: u8) -> Stage {
+    Stage { status, rows: 0, drops: entry.open(), puts: entry.open(), seen: empty() }
+}
+
+fn add(list: &entry.Batch, kind: u8, target: &[u8], body: &[u8]) -> Option<entry.Batch> {
+    let out = entry.open()
+    for spot in 0..list.size() {
+        out = out.push(list.kind(spot), list.key(spot), list.value(spot))?
+    }
+    out.push(kind, target, body)
+}
+
+fn value(slot: map.Slot, prior: &record.Record, steps: &plan.Plan) -> Option<field.Value> {
+    early slot.mode == map.Mode.copy.raw() => prior.at(slot.value)
+    early slot.mode == map.Mode.fill.raw() => steps.value(slot.value)
+    Option.some(field.null())
+}
+
+Seen : Self {
+    pub fn add(self: &Self, raw: &[u8]) -> Option<Seen> {
+        for spot in 0..self.count {
+            const at = spot * Size.pair.raw()
+            const start = self.spans[at].as<usize>()
+            const size = self.spans[at + 1].as<usize>()
+            early order.rank(&self.bytes[start..start + size], raw) == 0 => Option.none
+        }
+        const start = self.used
+        let bytes = key.widen(&self.bytes, key.Span { need: start + raw.len(), used: start })
+        key.paste(&var bytes, start, raw)
+        const row: [u64; 2] = [start.as<u64>(), raw.len().as<u64>()]
+        const spans = key.store(&self.spans, self.count * Size.pair.raw(), &row)
+        Option.some(Seen { count: self.count + 1, used: start + raw.len(), spans, bytes })
+    }
+}
+
+Frame : Self {
+    pub fn slice(self: &Self) -> &[u8] {
+        &self.body[..self.size]
+    }
+}
+
+Source : Self {
+    pub fn project(self: &Self, state: &map.Map, steps: &plan.Plan) -> Option<record.Record> {
+        let out = record.open()
+        for spot in 0..self.count {
+            const slot = state.field(self.pair.start, spot)?
+            const item = value(slot, &self.prior, steps)?
+            out = out.push(item)?
+        }
+        Option.some(out)
+    }
+}
+
+Probe : Self {
+    pub fn wire(self: &Self, stage: Stage, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> Stage {
+        early !stage.good() => stage
+        early self.out.state == link.State.empty.raw() => stage
+        early self.out.state != link.State.active.raw() => fail(field.Status.blank.raw())
+        early self.target == 0 || self.out.row.len() <= Size.lead.raw() => fail(field.Status.orphan.raw())
+        const goal = &self.out.row[Size.lead.raw()..]
+        const row = key.row(self.target, goal)
+        const check = prefix.join(&self.lead, &row)
+        const got = engine.read(snap, &check)
+        early got.tone == order.Tone.miss.raw() => fail(field.Status.orphan.raw())
+        early got.tone != order.Tone.pass.raw() => fail(field.Status.fault.raw())
+        const edge = prefix.join(&self.lead, &self.out.edge)
+        stage.put(&edge, &self.primary)
+    }
+}
+
+Stage : Self {
+    pub fn good(self: &Self) -> bool {
+        self.status == field.Status.none.raw()
+    }
+    pub fn merge(self: &Self) -> Option<entry.Batch> {
+        let out = entry.open()
+        for spot in 0..self.drops.size() {
+            out = out.push(self.drops.kind(spot), self.drops.key(spot), self.drops.value(spot))?
+        }
+        for spot in 0..self.puts.size() {
+            out = out.push(self.puts.kind(spot), self.puts.key(spot), self.puts.value(spot))?
+        }
+        Option.some(out)
+    }
+    pub fn drop(self: Self, target: &[u8]) -> Stage {
+        early !self.good() => self
+        const empty = [blank; 0]
+        switch add(&self.drops, entry.Kind.erase.raw(), target, &empty) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(drops) => Stage { drops, ..self }
+        }
+    }
+    pub fn equal(self: Self, target: &[u8], body: &[u8]) -> Stage {
+        early !self.good() => self
+        switch add(&self.drops, entry.Kind.equal.raw(), target, body) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(drops) => Stage { drops, ..self }
+        }
+    }
+    pub fn absent(self: Self, target: &[u8]) -> Stage {
+        early !self.good() => self
+        const empty = [blank; 0]
+        switch add(&self.drops, entry.Kind.absent.raw(), target, &empty) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(drops) => Stage { drops, ..self }
+        }
+    }
+    pub fn put(self: Self, target: &[u8], body: &[u8]) -> Stage {
+        early !self.good() => self
+        switch add(&self.puts, entry.Kind.put.raw(), target, body) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(puts) => Stage { puts, ..self }
+        }
+    }
+    pub fn unique(self: Self, target: &[u8], body: &[u8]) -> Stage {
+        early !self.good() => self
+        switch self.seen.add(target) {
+            Option.none => fail(field.Status.unique.raw())
+            Option.some(seen) => (Stage { seen, ..self }).put(target, body)
+        }
+    }
+    fn bump(self: Self) -> Stage {
+        early !self.good() => self
+        Stage { rows: self.rows + 1, ..self }
+    }
+    pub fn row(self: Self, item: &Frame, next: &Row, fresh: &[u8]) -> Stage {
+        early !self.good() => self
+        early next.pair.old == next.pair.next && !next.pair.dirty => self
+        let out = self.equal(&item.full, item.slice())
+        early next.pair.old == next.pair.next => out.put(&item.full, fresh).bump()
+        const body = key.row(next.pair.next, &next.primary)
+        const moved = prefix.join(&next.lead, &body)
+        out = out.drop(&item.full)
+        early !next.taken => out.absent(&moved).put(&moved, fresh).bump()
+        out.put(&moved, fresh).bump()
+    }
+    pub fn marks(self: Self, next: &Row, state: &map.Map, model: &schema.Schema) -> Stage {
+        let out = self
+        for spot in 0..state.marks() {
+            early !out.good() => break
+            const mark = switch state.entry(spot) {
+                Option.none => map.Mark { action: 0, table: 0, code: 0, unique: false }
+                Option.some(got) => got
+            }
+            early mark.action != map.Action.build.raw() || mark.table != next.pair.next => continue
+            out = out.attach(mark, next, model)
+        }
+        out
+    }
+    fn attach(self: Self, mark: map.Mark, next: &Row, model: &schema.Schema) -> Stage {
+        const spec = switch model.find(key.Tag { table: mark.table, code: mark.code }) {
+            Option.none => schema.Index { table: 0, code: 0, unique: false, start: 0, count: 0 }
+            Option.some(got) => got
+        }
+        early spec.table == 0 => fail(field.Status.fault.raw())
+        switch index.project(spec, model, &next.record, &next.primary) {
+            Option.none => fail(field.Status.fault.raw())
+            Option.some(inner) => {
+                const full = prefix.join(&next.lead, &inner)
+                early mark.unique => self.unique(&full, &next.primary)
+                self.put(&full, &next.primary)
+            }
+        }
+    }
+    pub fn index(self: Self, full: &[u8], state: &map.Map) -> Stage {
+        early !self.good() => self
+        early full.len() < scope.width + Size.wide.raw() => fail(field.Status.corrupt.raw())
+        const inner = &full[scope.width..]
+        const table = key.read(inner, 1, Size.pair.raw()).as<u16>()
+        const code = key.read(inner, Size.lead.raw(), Size.pair.raw()).as<u16>()
+        early !state.drops(table, code) => self
+        self.drop(full)
+    }
+    pub fn edge(self: Self, item: &Frame, state: &map.Map) -> Stage {
+        early !self.good() => self
+        early item.full.len() < scope.width + Size.tail.raw() + item.size => fail(field.Status.corrupt.raw())
+        const inner = &item.full[scope.width..]
+        const at = inner.len() - item.size - Size.head.raw()
+        const code = key.read(inner, at, Size.pair.raw()).as<u16>()
+        early !state.cuts(code) => self
+        self.drop(&item.full)
+    }
+    pub fn head(self: Self, item: &Frame, state: &map.Map, old: &schema.Schema) -> Stage {
+        early !self.good() => self
+        early item.full.len() <= scope.width + Size.head.raw() => fail(field.Status.corrupt.raw())
+        const inner = &item.full[scope.width..]
+        early inner[1] != key.Space.row.raw() => fail(field.Status.corrupt.raw())
+        const table = key.read(inner, Size.pair.raw(), Size.pair.raw()).as<u16>()
+        const primary = &inner[Size.head.raw()..]
+        const pair = switch state.forward(table) {
+            Option.none => map.Table { old: 0, next: 0, dirty: false, start: 0 }
+            Option.some(got) => got
+        }
+        early pair.old == 0 => fail(field.Status.corrupt.raw())
+        early pair.old == pair.next => self
+        const valid = switch control.unpack(item.slice()) {
+            Option.none => false
+            Option.some(got) => got.revision > 0
+        }
+        early !valid => fail(field.Status.corrupt.raw())
+        const top = scope.header(pair.next, primary)
+        const moved = prefix.join(&item.full[..scope.width], &top)
+        let out = self.equal(&item.full, item.slice()).drop(&item.full)
+        early !old.has(pair.next) => out.absent(&moved).put(&moved, item.slice())
+        out.put(&moved, item.slice())
+    }
+}

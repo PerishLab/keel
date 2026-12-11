@@ -35,9 +35,7 @@ struct Pin {
 }
 
 pub fn header(table: u16, primary: &[u8]) -> List<u8> {
-    const base = key.row(table, primary)
-    const lead = [scope.Space.control.raw(); 1]
-    prefix.join(&lead, &base)
+    scope.header(table, primary)
 }
 
 fn plan(primary: &[u8], change: &control.Change, model: &schema.Schema) -> Option<store.Draft> {

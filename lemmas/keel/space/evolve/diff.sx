@@ -1,0 +1,213 @@
+import keel.seal
+import keel.space.evolve.{catalog, codec, map, plan, rule}
+import keel.space.model.{key, schema}
+import keel.tree.order
+
+pub enum Verdict: u8 {
+    same = 1
+    forward = 2
+    reject = 3
+    fault = 4
+}
+
+Verdict : Copy {}
+
+pub struct Report {
+    pub verdict: u8
+    pub reason: u8
+    pub epoch: u64
+    pub current: seal.Sum
+    pub target: seal.Sum
+    pub summary: map.Summary
+}
+
+Report : Copy {}
+
+pub struct Resolved {
+    pub report: Report
+    pub plan: map.Map
+}
+
+pub struct Checker {
+    pub marker: u8
+}
+
+Checker : Copy {}
+
+struct Scope {
+    state: map.Map
+}
+
+struct Edge {
+    old: schema.Link
+    next: schema.Link
+}
+
+Edge : Copy {}
+
+pub fn open(marker: u8) -> Checker {
+    Checker { marker }
+}
+
+pub fn fault(reason: u8, epoch: u64, current: seal.Sum, target: seal.Sum) -> Report {
+    Report { verdict: Verdict.fault.raw(), reason, epoch, current, target, summary: map.summary(0) }
+}
+
+fn pair(item: Option<map.Table>) -> map.Table {
+    switch item {
+        Option.none => map.Table { old: 0, next: 0, dirty: false, start: 0 }
+        Option.some(got) => got
+    }
+}
+
+fn mark(item: Option<schema.Index>) -> schema.Index {
+    switch item {
+        Option.none => schema.Index { table: 0, code: 0, unique: false, start: 0, count: 0 }
+        Option.some(got) => got
+    }
+}
+
+fn link(item: Option<schema.Link>) -> schema.Link {
+    switch item {
+        Option.none => schema.Link { code: 0, source: 0, target: 0, start: 0, count: 0 }
+        Option.some(got) => got
+    }
+}
+
+fn hit(got: Option<usize>, right: usize) -> bool {
+    switch got {
+        Option.none => false
+        Option.some(slot) => slot == right
+    }
+}
+
+Edge : Self {
+    fn valid(self: Self, state: &map.Map, old: &schema.Schema, next: &schema.Schema) -> bool {
+        const found = pair(state.forward(self.old.source))
+        const goal = pair(state.forward(self.old.target))
+        early found.old == 0 || goal.old == 0 => false
+        early self.next.source != found.next || self.next.target != goal.next || self.next.count != self.old.count => false
+        const total = next.count(found.next)
+        for offset in 0..self.old.count {
+            const left = old.slot(self.old.start + offset)
+            const right = next.slot(self.next.start + offset)
+            early !hit(state.mapped(found, left, total), right) => false
+        }
+        true
+    }
+}
+
+Scope : Self {
+    fn equal(self: &Self, item: schema.Index, old: &schema.Schema, next: &schema.Schema) -> bool {
+        const found = pair(self.state.forward(item.table))
+        early found.old == 0 || found.old != found.next => false
+        const other = mark(next.find(key.Tag { table: found.next, code: item.code }))
+        early other.table == 0 || other.unique != item.unique || other.count != item.count => false
+        const total = next.count(found.next)
+        for offset in 0..item.count {
+            const left = old.slot(item.start + offset)
+            const right = next.slot(other.start + offset)
+            early !hit(self.state.mapped(found, left, total), right) => false
+        }
+        true
+    }
+    fn kept(self: &Self, item: schema.Index, old: &schema.Schema, next: &schema.Schema) -> bool {
+        const found = pair(self.state.origin(item.table))
+        early found.old == 0 || found.old != found.next => false
+        switch old.find(key.Tag { table: found.old, code: item.code }) {
+            Option.none => false
+            Option.some(prior) => self.equal(prior, old, next)
+        }
+    }
+    fn indexes(self: Self, old: &schema.Schema, next: &schema.Schema) -> map.Map {
+        let work = self
+        let dropped = work.state.summary().dropped
+        let added = work.state.summary().added
+        for spot in 0..old.stats().indexes {
+            const item = mark(old.entry(spot))
+            early item.table == 0 => map.reject(map.Reason.corrupt.raw())
+            early work.equal(item, old, next) => continue
+            const held = work.state
+            work = Scope { state: held.index(map.Mark { action: map.Action.drop.raw(), table: item.table, code: item.code, unique: item.unique }) }
+            dropped += 1
+        }
+        for spot in 0..next.stats().indexes {
+            const item = mark(next.entry(spot))
+            early item.table == 0 => map.reject(map.Reason.shape.raw())
+            early work.kept(item, old, next) => continue
+            added += 1
+            early pair(work.state.origin(item.table)).old == 0 => continue
+            const held = work.state
+            work = Scope { state: held.index(map.Mark { action: map.Action.build.raw(), table: item.table, code: item.code, unique: item.unique }) }
+        }
+        const held = work.state
+        const base = held.summary()
+        held.set(map.Summary { added, dropped, ..base })
+    }
+    fn drop(self: Self, item: schema.Link, old: &schema.Schema, next: &schema.Schema) -> map.Map {
+        const other = link(next.route(item.code))
+        const held = self.state
+        early other.code == 0 => held.edge(map.Route { action: map.Action.drop.raw(), code: item.code, source: item.source, target: item.target })
+        early !(Edge { old: item, next: other }).valid(&held, old, next) => map.reject(map.Reason.link.raw())
+        early item.source == other.source && item.target == other.target => held
+        let out = held.edge(map.Route { action: map.Action.drop.raw(), code: item.code, source: item.source, target: item.target })
+        out = out.edge(map.Route { action: map.Action.build.raw(), code: other.code, source: other.source, target: other.target })
+        const base = out.summary()
+        out.set(map.Summary { links: base.links + 1, ..base })
+    }
+    fn links(self: Self, old: &schema.Schema, next: &schema.Schema) -> map.Map {
+        let out = self.state
+        for spot in 0..old.stats().links {
+            const item = link(old.edge(spot))
+            early item.code == 0 => map.reject(map.Reason.corrupt.raw())
+            out = (Scope { state: out }).drop(item, old, next)
+            early !out.good() => out
+        }
+        let links = out.summary().links
+        for spot in 0..next.stats().links {
+            const item = link(next.edge(spot))
+            early item.code == 0 => map.reject(map.Reason.shape.raw())
+            early link(old.route(item.code)).code > 0 => continue
+            links += 1
+            early pair(out.origin(item.source)).old == 0 => continue
+            out = out.edge(map.Route { action: map.Action.build.raw(), code: item.code, source: item.source, target: item.target })
+        }
+        const base = out.summary()
+        out.set(map.Summary { links, ..base })
+    }
+}
+
+Checker : Self {
+    fn pinned(self: Self, state: &catalog.Catalog, steps: &plan.Plan) -> bool {
+        early self.marker != 0 => false
+        early steps.pinned() && !catalog.match(steps.prior().main, steps.prior().twin, state.digest.main, state.digest.twin) => false
+        early steps.expected() != 0 && steps.expected() != state.epoch => false
+        true
+    }
+    fn fail(self: Self, state: &catalog.Catalog, goal: seal.Sum, plan: map.Map) -> Resolved {
+        const verdict = order.pick(self.marker == 0, Verdict.reject.raw().as<u64>(), Verdict.fault.raw().as<u64>()).as<u8>()
+        const report = Report { verdict, reason: plan.reason, epoch: state.epoch, current: state.digest, target: goal, summary: map.summary(0) }
+        Resolved { report, plan }
+    }
+    fn match(self: Self, state: &catalog.Catalog, goal: seal.Sum) -> Resolved {
+        const verdict = order.pick(self.marker == 0, Verdict.same.raw().as<u64>(), Verdict.fault.raw().as<u64>()).as<u8>()
+        const report = Report { verdict, reason: map.Reason.none.raw(), epoch: state.epoch, current: state.digest, target: goal, summary: map.summary(0) }
+        Resolved { report, plan: map.open() }
+    }
+    pub fn analyze(self: Self, state: &catalog.Catalog, next: &schema.Schema, steps: &plan.Plan) -> Resolved {
+        const goal = codec.packer().digest(next)
+        early !self.pinned(state, steps) => self.fail(state, goal, map.reject(map.Reason.prior.raw()))
+        early catalog.match(state.digest.main, state.digest.twin, goal.main, goal.twin) => self.match(state, goal)
+        const first = rule.open(0).build(&state.model, next, steps)
+        early !first.good() => self.fail(state, goal, first)
+        const second = (Scope { state: first }).indexes(&state.model, next)
+        early !second.good() => self.fail(state, goal, second)
+        const third = (Scope { state: second }).links(&state.model, next)
+        early !third.good() => self.fail(state, goal, third)
+        const report = Report { verdict: Verdict.forward.raw(), reason: map.Reason.none.raw(), epoch: state.epoch, current: state.digest, target: goal, summary: third.summary() }
+        Resolved { report, plan: third }
+    }
+    pub fn check(self: Self, state: &catalog.Catalog, next: &schema.Schema, steps: &plan.Plan) -> Report {
+        self.analyze(state, next, steps).report
+    }
+}

@@ -1,6 +1,8 @@
 import keel.root.engine.kernel
 import keel.root.gate.{actor, audit, birth, control, face, scope, trade}
+import keel.root.journal.segment
 import keel.seal
+import keel.space.evolve.{apply, catalog, codec, diff, history, map, plan}
 import keel.space.model.{field, query, schema, store}
 import keel.tree.order
 
@@ -19,7 +21,7 @@ pub struct Core {
 }
 
 pub fn open(model: schema.Schema, engine: kernel.Engine) -> Estate {
-    const digest = model.digest()
+    const digest = codec.packer().digest(&model)
     Estate { engine, model, digest }
 }
 
@@ -35,12 +37,55 @@ fn permit(route: face.Route, operator: &actor.Operator) -> bool {
     operator.allows(route.source, actor.Action.read) && operator.allows(route.target, actor.Action.read)
 }
 
+fn fault(status: u8) -> u8 {
+    early status == scope.Status.version.raw() => segment.Status.version.raw()
+    early status == field.Status.corrupt.raw() => segment.Status.corrupt.raw()
+    segment.Status.fault.raw()
+}
+
+fn reason(status: u8) -> u8 {
+    early status == scope.Status.unsealed.raw() => map.Reason.unsealed.raw()
+    early status == scope.Status.version.raw() => map.Reason.version.raw()
+    map.Reason.corrupt.raw()
+}
+
+fn stop(status: u8, report: &var kernel.Boot) -> Option<Estate> {
+    *report = kernel.Boot { status: fault(status), ..*report }
+    Option.none
+}
+
 Estate : Self {
     pub fn bootstrap(self: &var Self, request: &birth.Bootstrap) -> birth.State {
         birth.boot(request, &self.model, &var self.engine)
     }
+    pub fn target(self: Self, model: schema.Schema) -> Estate {
+        open(model, self.engine)
+    }
+    pub fn detach(self: Self) -> kernel.Engine {
+        self.engine
+    }
+    pub fn check(self: &var Self) -> u8 {
+        birth.read(self.digest, &var self.engine).status
+    }
+    pub fn catalog(self: &var Self) -> catalog.Loaded {
+        catalog.read(0, &var self.engine)
+    }
+    pub fn compact(self: &var Self) -> u8 {
+        self.engine.compact()
+    }
+    pub fn review(self: &var Self, steps: &plan.Plan) -> diff.Report {
+        const empty = seal.Sum { main: 0, twin: 0 }
+        const state = birth.load(0, &var self.engine)
+        early state.status != scope.Status.sealed.raw() => diff.fault(reason(state.status), 0, empty, self.digest)
+        const loaded = catalog.read(0, &var self.engine)
+        early loaded.status != catalog.Status.none.raw() => diff.fault(map.Reason.corrupt.raw(), 0, empty, self.digest)
+        diff.open(0).check(&loaded.catalog, &self.model, steps)
+    }
     pub fn recover(self: Self, model: schema.Schema, report: &var kernel.Boot) -> Option<Estate> {
-        const engine = self.engine.reboot(report)?
+        let engine = self.engine.reboot(report)?
+        const state = birth.load(0, &var engine)
+        const good = state.status == scope.Status.sealed.raw() || state.status == scope.Status.unsealed.raw()
+        early !good => stop(state.status, report)
         Option.some(open(model, engine))
     }
     fn admit(self: &var Self, claim: actor.Claim, core: bool) -> u8 {
@@ -52,6 +97,18 @@ Estate : Self {
                 early order.rank(&claim.estate, &item.estate) != 0 => scope.Status.denied.raw()
                 early core && (!claim.core || order.rank(&claim.actor, &item.root) != 0) => scope.Status.denied.raw()
                 field.Status.none.raw()
+            }
+        }
+    }
+    fn guard(self: &var Self, claim: actor.Claim) -> birth.State {
+        const current = birth.load(0, &var self.engine)
+        const status = current.status
+        switch current.record {
+            Option.none => birth.stop(status)
+            Option.some(item) => {
+                early !claim.core || order.rank(&claim.estate, &item.estate) != 0 => birth.stop(scope.Status.denied.raw())
+                early order.rank(&claim.actor, &item.root) != 0 => birth.stop(scope.Status.denied.raw())
+                birth.State { status: scope.Status.sealed.raw(), record: Option.some(item) }
             }
         }
     }
@@ -133,5 +190,28 @@ Core : Self {
     pub fn event(self: &Self, lsn: u64, estate: &var Estate) -> Option<audit.Event> {
         early estate.admit(self.operator.claims(), true) != field.Status.none.raw() => Option.none
         audit.read(lsn, &var estate.engine)
+    }
+    pub fn review(self: &Self, steps: &plan.Plan, estate: &var Estate) -> diff.Report {
+        const empty = seal.Sum { main: 0, twin: 0 }
+        const checked = estate.guard(self.operator.claims())
+        early checked.status != scope.Status.sealed.raw() => diff.fault(reason(checked.status), 0, empty, estate.digest)
+        estate.review(steps)
+    }
+    pub fn migrate(self: &Self, steps: &plan.Plan, estate: &var Estate) -> apply.Receipt {
+        const claim = self.operator.claims()
+        const checked = estate.guard(claim)
+        const status = checked.status
+        switch checked.record {
+            Option.none => apply.reject(status, diff.Verdict.fault.raw(), reason(status), 0)
+            Option.some(prior) => {
+                const next = birth.Seal { model: estate.digest, ..prior }
+                const order = apply.Request { actor: claim.actor, seal: birth.pack(prior), next: birth.pack(next) }
+                order.run(&estate.model, steps, &var estate.engine)
+            }
+        }
+    }
+    pub fn stage(self: &Self, epoch: u64, estate: &var Estate) -> Option<history.Record> {
+        early estate.guard(self.operator.claims()).status != scope.Status.sealed.raw() => Option.none
+        history.read(epoch, &var estate.engine)
     }
 }
