@@ -1,0 +1,128 @@
+import keel.root.command.{entry, stamp}
+import keel.root.engine.kernel
+import keel.root.gate.{actor, scope}
+import keel.seal
+import keel.space.epoch
+import keel.space.model.key
+import keel.tree.order
+
+pub const magic: u64 = 0x545349484c45454b
+pub const format: u32 = 1
+pub const width: usize = 136
+const blank: u8 = 0
+
+enum Unit: usize {
+    wide = 4
+    word = 8
+}
+
+Unit : Copy {}
+
+enum Spot: usize {
+    magic = 0
+    format = 8
+    pad = 12
+    epoch = 16
+    lsn = 24
+    time = 32
+    actor = 40
+    first = 72
+    second = 80
+    main = 88
+    twin = 96
+    rows = 104
+    renames = 112
+    changes = 116
+    check = 120
+    extra = 128
+}
+
+Spot : Copy {}
+
+pub struct Stats {
+    pub rows: u64
+    pub renames: u32
+    pub changes: u32
+}
+
+Stats : Copy {}
+
+pub struct Entry {
+    pub epoch: u64
+    pub lsn: u64
+    pub time: u64
+    pub actor: [u8; 32]
+    pub prior: seal.Sum
+    pub next: seal.Sum
+}
+
+Entry : Copy {}
+
+pub struct Record {
+    pub entry: Entry
+    pub stats: Stats
+}
+
+Record : Copy {}
+
+pub fn pack(item: Record) -> List<u8> {
+    let raw = List.filled(width, blank)
+    key.write(&var raw, Spot.magic.raw(), magic, Unit.word.raw())
+    key.write(&var raw, Spot.format.raw(), format.as<u64>(), Unit.wide.raw())
+    key.write(&var raw, Spot.epoch.raw(), item.entry.epoch, Unit.word.raw())
+    key.write(&var raw, Spot.lsn.raw(), item.entry.lsn, Unit.word.raw())
+    key.write(&var raw, Spot.time.raw(), item.entry.time, Unit.word.raw())
+    key.paste(&var raw, Spot.actor.raw(), &item.entry.actor)
+    key.write(&var raw, Spot.first.raw(), item.entry.prior.main, Unit.word.raw())
+    key.write(&var raw, Spot.second.raw(), item.entry.prior.twin, Unit.word.raw())
+    key.write(&var raw, Spot.main.raw(), item.entry.next.main, Unit.word.raw())
+    key.write(&var raw, Spot.twin.raw(), item.entry.next.twin, Unit.word.raw())
+    key.write(&var raw, Spot.rows.raw(), item.stats.rows, Unit.word.raw())
+    key.write(&var raw, Spot.renames.raw(), item.stats.renames.as<u64>(), Unit.wide.raw())
+    key.write(&var raw, Spot.changes.raw(), item.stats.changes.as<u64>(), Unit.wide.raw())
+    const sum = seal.digest(&raw[..Spot.check.raw()], &raw[..0])
+    key.write(&var raw, Spot.check.raw(), sum.main, Unit.word.raw())
+    key.write(&var raw, Spot.extra.raw(), sum.twin, Unit.word.raw())
+    raw
+}
+
+pub fn unpack(raw: &[u8]) -> Option<Record> {
+    early raw.len() != width => Option.none
+    early key.read(raw, Spot.magic.raw(), Unit.word.raw()) != magic => Option.none
+    early key.read(raw, Spot.format.raw(), Unit.wide.raw()).as<u32>() != format => Option.none
+    early key.read(raw, Spot.pad.raw(), Unit.wide.raw()) != 0 => Option.none
+    const sum = seal.digest(&raw[..Spot.check.raw()], &raw[..0])
+    const saved = seal.Sum { main: key.read(raw, Spot.check.raw(), Unit.word.raw()), twin: key.read(raw, Spot.extra.raw(), Unit.word.raw()) }
+    early sum.main != saved.main || sum.twin != saved.twin => Option.none
+    let who = stamp.zero
+    (&var who).copy(&raw[Spot.actor.raw()..Spot.first.raw()])
+    const epoch = key.read(raw, Spot.epoch.raw(), Unit.word.raw())
+    const lsn = key.read(raw, Spot.lsn.raw(), Unit.word.raw())
+    const tick = key.read(raw, Spot.time.raw(), Unit.word.raw())
+    early epoch == 0 || lsn == 0 => Option.none
+    early tick == 0 || !actor.named(&who) => Option.none
+    const prior = seal.Sum { main: key.read(raw, Spot.first.raw(), Unit.word.raw()), twin: key.read(raw, Spot.second.raw(), Unit.word.raw()) }
+    const next = seal.Sum { main: key.read(raw, Spot.main.raw(), Unit.word.raw()), twin: key.read(raw, Spot.twin.raw(), Unit.word.raw()) }
+    const entry = Entry { epoch, lsn, time: tick, actor: who, prior, next }
+    const stats = Stats { rows: key.read(raw, Spot.rows.raw(), Unit.word.raw()), renames: key.read(raw, Spot.renames.raw(), Unit.wide.raw()).as<u32>(), changes: key.read(raw, Spot.changes.raw(), Unit.wide.raw()).as<u32>() }
+    Option.some(Record { entry, stats })
+}
+
+pub fn frame(item: Record, batch: entry.Batch) -> Option<entry.Batch> {
+    const target = scope.slot(scope.Space.history, item.entry.epoch)
+    const body = pack(item)
+    const test = batch.absent(&target)?
+    test.push(entry.Kind.put.raw(), &target, &body)
+}
+
+pub fn read(stage: u64, engine: &var kernel.Engine) -> Option<Record> {
+    early stage == 0 => Option.none
+    let held = engine.snapshot()?
+    const target = scope.slot(scope.Space.history, stage)
+    const got = engine.read(&held, &target)
+    early engine.release(&var held) != epoch.Status.none => Option.none
+    early got.tone != order.Tone.pass.raw() => Option.none
+    const item = unpack(got.slice())?
+    early item.entry.epoch != stage => Option.none
+    Option.some(item)
+}

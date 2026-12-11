@@ -1,0 +1,247 @@
+import keel.seal
+import keel.space.model.{field, key, schema}
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+const shift: u64 = 32
+const half: u64 = 16
+const mask: u64 = 0xffff
+
+enum Unit: usize {
+    short = 2
+    wide = 4
+    floor = 64
+}
+
+Unit : Copy {}
+
+pub struct Decoded {
+    pub model: schema.Schema
+    pub at: usize
+}
+
+pub struct Counts {
+    pub tables: usize
+    pub indexes: usize
+    pub links: usize
+}
+
+Counts : Copy {}
+
+pub struct Packer {
+    used: usize
+    data: List<u8>
+}
+
+struct Reader {
+    at: usize
+}
+
+Reader : Copy {}
+
+fn sort(items: &var [u64]) {
+    for left in 0..items.len() {
+        for right in left + 1..items.len() {
+            early items[right] >= items[left] => continue
+            const keep = items[left]
+            items[left] = items[right]
+            items[right] = keep
+        }
+    }
+}
+
+pub fn packer() -> Packer {
+    Packer { used: 0, data: List.filled(Unit.floor.raw(), blank) }
+}
+
+Packer : Self {
+    fn grow(self: Self, need: usize) -> Packer {
+        early self.data.len() >= need => self
+        Packer { used: self.used, data: key.widen(&self.data, key.Span { need, used: self.used }) }
+    }
+    fn byte(self: Self, value: u8) -> Packer {
+        const need = self.used + 1
+        let out = self.grow(need)
+        out.data[out.used] = value
+        Packer { used: out.used + 1, data: out.data }
+    }
+    fn number(self: Self, value: u64, count: usize) -> Packer {
+        const need = self.used + count
+        let out = self.grow(need)
+        key.write(&var out.data, out.used, value, count)
+        Packer { used: out.used + count, data: out.data }
+    }
+    fn slice(self: Self, raw: &[u8]) -> Packer {
+        const need = self.used + raw.len()
+        let out = self.grow(need)
+        key.paste(&var out.data, out.used, raw)
+        Packer { used: out.used + raw.len(), data: out.data }
+    }
+    fn bytes(self: Self) -> List<u8> {
+        field.copy(&self.data[..self.used])
+    }
+    fn table(self: Self, code: u16, model: &schema.Schema) -> Option<Packer> {
+        const title = model.title(code)?
+        const count = model.count(code)
+        let out = self.number(code.as<u64>(), Unit.short.raw())
+        out = out.number(title.len().as<u64>(), Unit.short.raw()).slice(title)
+        out = out.number(count.as<u64>(), Unit.short.raw())
+        for slot in 0..count {
+            const label = model.label(code, slot)?
+            const item = model.column(code, slot)?
+            out = out.number(label.len().as<u64>(), Unit.short.raw()).slice(label)
+            out = out.byte(item.kind).byte(order.pick(item.optional, 1, 0).as<u8>())
+            out = out.number(item.width.as<u64>(), Unit.wide.raw())
+        }
+        const keys = model.keys(code)
+        out = out.number(keys.as<u64>(), Unit.short.raw())
+        for spot in 0..keys {
+            out = out.number(model.key(code, spot)?.as<u64>(), Unit.short.raw())
+        }
+        Option.some(out)
+    }
+    fn tables(self: Self, model: &schema.Schema) -> Option<Packer> {
+        const total = model.stats().tables
+        early total == 0 => Option.some(self)
+        let list = List.filled(total, zero)
+        for spot in 0..total {
+            list[spot] = model.table(spot)?.as<u64>()
+        }
+        sort(&var list)
+        let out = self
+        for spot in 0..total {
+            out = out.table(list[spot].as<u16>(), model)?
+        }
+        Option.some(out)
+    }
+    fn indexes(self: Self, model: &schema.Schema) -> Option<Packer> {
+        const total = model.stats().indexes
+        early total == 0 => Option.some(self)
+        let list = List.filled(total, zero)
+        for spot in 0..total {
+            const item = model.entry(spot)?
+            list[spot] = (item.table.as<u64>() << shift) | (item.code.as<u64>() << half) | spot.as<u64>()
+        }
+        sort(&var list)
+        let out = self
+        for spot in 0..total {
+            const item = model.entry((list[spot] & mask).as<usize>())?
+            out = out.number(item.table.as<u64>(), Unit.short.raw())
+            out = out.number(item.code.as<u64>(), Unit.short.raw())
+            out = out.byte(order.pick(item.unique, 1, 0).as<u8>())
+            out = out.number(item.count.as<u64>(), Unit.short.raw())
+            for offset in 0..item.count {
+                out = out.number(model.slot(item.start + offset).as<u64>(), Unit.short.raw())
+            }
+        }
+        Option.some(out)
+    }
+    fn links(self: Self, model: &schema.Schema) -> Option<Packer> {
+        const total = model.stats().links
+        early total == 0 => Option.some(self)
+        let list = List.filled(total, zero)
+        for spot in 0..total {
+            const item = model.edge(spot)?
+            list[spot] = (item.code.as<u64>() << shift) | spot.as<u64>()
+        }
+        sort(&var list)
+        let out = self
+        for spot in 0..total {
+            const item = model.edge((list[spot] & mask).as<usize>())?
+            out = out.number(item.code.as<u64>(), Unit.short.raw())
+            out = out.number(item.source.as<u64>(), Unit.short.raw())
+            out = out.number(item.target.as<u64>(), Unit.short.raw())
+            out = out.number(item.count.as<u64>(), Unit.short.raw())
+            for offset in 0..item.count {
+                out = out.number(model.slot(item.start + offset).as<u64>(), Unit.short.raw())
+            }
+        }
+        Option.some(out)
+    }
+    pub fn encode(self: Self, model: &schema.Schema) -> Option<List<u8>> {
+        const first = self.tables(model)?
+        const second = first.indexes(model)?
+        const third = second.links(model)?
+        Option.some(third.bytes())
+    }
+    pub fn digest(self: Self, model: &schema.Schema) -> seal.Sum {
+        switch self.encode(model) {
+            Option.none => seal.Sum { main: 0, twin: 0 }
+            Option.some(body) => seal.digest(&body, &body[..0])
+        }
+    }
+}
+
+Reader : Self {
+    fn number(self: &var Self, raw: &[u8], count: usize) -> Option<u64> {
+        early raw.len() - self.at < count => Option.none
+        const value = key.read(raw, self.at, count)
+        self.at += count
+        Option.some(value)
+    }
+    fn slots(self: &var Self, raw: &[u8]) -> Option<List<usize>> {
+        const count = self.number(raw, Unit.short.raw())?.as<usize>()
+        early count == 0 => Option.none
+        let list = List.filled(count, 0)
+        for spot in 0..count {
+            list[spot] = self.number(raw, Unit.short.raw())?.as<usize>()
+        }
+        Option.some(list)
+    }
+    fn field(self: &var Self, raw: &[u8], code: u16, base: schema.Schema) -> Option<schema.Schema> {
+        const size = self.number(raw, Unit.short.raw())?.as<usize>()
+        early raw.len() - self.at < size => Option.none
+        const label = &raw[self.at..self.at + size]
+        self.at += size
+        const kind = self.number(raw, 1)?.as<u8>()
+        const allow = self.number(raw, 1)?
+        early allow > 1 => Option.none
+        const width = self.number(raw, Unit.wide.raw())?.as<usize>()
+        base.member(code, label, field.Spec { kind, optional: allow == 1, width })
+    }
+    fn table(self: &var Self, raw: &[u8], base: schema.Schema) -> Option<schema.Schema> {
+        const code = self.number(raw, Unit.short.raw())?.as<u16>()
+        const size = self.number(raw, Unit.short.raw())?.as<usize>()
+        early raw.len() - self.at < size => Option.none
+        const title = &raw[self.at..self.at + size]
+        self.at += size
+        let out = base.define(code, title)?
+        const fields = self.number(raw, Unit.short.raw())?.as<usize>()
+        for spot in 0..fields {
+            out = self.field(raw, code, out)?
+        }
+        const primary = self.slots(raw)?
+        out.primary(code, &primary)
+    }
+    fn index(self: &var Self, raw: &[u8], base: schema.Schema) -> Option<schema.Schema> {
+        const code = self.number(raw, Unit.short.raw())?.as<u16>()
+        const tag = self.number(raw, Unit.short.raw())?.as<u16>()
+        const unique = self.number(raw, 1)?
+        early unique > 1 => Option.none
+        const list = self.slots(raw)?
+        base.mark(key.Tag { table: code, code: tag }, unique == 1, &list)
+    }
+    fn link(self: &var Self, raw: &[u8], base: schema.Schema) -> Option<schema.Schema> {
+        const code = self.number(raw, Unit.short.raw())?.as<u16>()
+        const source = self.number(raw, Unit.short.raw())?.as<u16>()
+        const target = self.number(raw, Unit.short.raw())?.as<u16>()
+        const list = self.slots(raw)?
+        base.link(schema.Edge { code, source, target }, &list)
+    }
+}
+
+pub fn decode(raw: &[u8], counts: Counts) -> Option<Decoded> {
+    let read = Reader { at: 0 }
+    let model = schema.open()
+    for spot in 0..counts.tables {
+        model = read.table(raw, model)?
+    }
+    for spot in 0..counts.indexes {
+        model = read.index(raw, model)?
+    }
+    for spot in 0..counts.links {
+        model = read.link(raw, model)?
+    }
+    Option.some(Decoded { model, at: read.at })
+}

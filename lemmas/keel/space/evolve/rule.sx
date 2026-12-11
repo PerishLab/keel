@@ -1,0 +1,316 @@
+import keel.space.evolve.{map, plan}
+import keel.space.model.{field, schema}
+import keel.tree.order
+
+const none: usize = 0xffffffff
+
+pub struct Resolver {
+    pub marker: u8
+}
+
+Resolver : Copy {}
+
+struct Match {
+    reason: u8
+    slot: usize
+    renamed: bool
+}
+
+Match : Copy {}
+
+struct Build {
+    spot: usize
+    slot: usize
+    pair: map.Table
+    out: map.Map
+}
+
+pub fn open(marker: u8) -> Resolver {
+    Resolver { marker }
+}
+
+fn code(item: Option<u16>) -> u16 {
+    switch item {
+        Option.none => 0
+        Option.some(value) => value
+    }
+}
+
+fn slot(item: Option<usize>) -> usize {
+    switch item {
+        Option.none => none
+        Option.some(value) => value
+    }
+}
+
+fn check(spot: usize, name: &[u8], steps: &plan.Plan, first: bool) -> bool {
+    early steps.kind(spot) != plan.Kind.table.raw() => false
+    early first => order.rank(steps.first(spot), name) == 0
+    order.rank(steps.second(spot), name) == 0
+}
+
+fn targeted(name: &[u8], steps: &plan.Plan) -> bool {
+    for spot in 0..steps.count() {
+        early check(spot, name, steps, false) => true
+    }
+    false
+}
+
+fn renamed(name: &[u8], steps: &plan.Plan) -> Option<usize> {
+    for spot in 0..steps.count() {
+        early check(spot, name, steps, true) => Option.some(spot)
+    }
+    Option.none
+}
+
+fn title(table: u16, name: &[u8], model: &schema.Schema) -> bool {
+    switch model.title(table) {
+        Option.none => false
+        Option.some(raw) => order.rank(raw, name) == 0
+    }
+}
+
+fn reason(kind: u8) -> u8 {
+    early kind == plan.Kind.field.raw() => map.Reason.rename.raw()
+    map.Reason.value.raw()
+}
+
+fn pair(old: u16) -> map.Table {
+    map.Table { old, next: 0, dirty: false, start: 0 }
+}
+
+fn grow(state: map.Map, fields: usize, mode: u64, value: usize) -> map.Map {
+    const out = state.slot(mode, value)
+    const base = out.summary()
+    out.set(map.Summary { fields, ..base })
+}
+
+fn allow(table: u16, slot: usize, model: &schema.Schema) -> bool {
+    switch model.column(table, slot) {
+        Option.none => false
+        Option.some(item) => item.optional
+    }
+}
+
+Build : Self {
+    fn owns(self: &Self, name: &[u8], old: &schema.Schema, next: &schema.Schema) -> bool {
+        title(self.pair.old, name, old) || title(self.pair.next, name, next)
+    }
+    fn lookup(self: &Self, name: &[u8], old: &schema.Schema, next: &schema.Schema) -> Option<map.Table> {
+        for spot in 0..self.out.total() {
+            const pair = self.out.table(spot)?
+            early title(pair.old, name, old) || title(pair.next, name, next) => Option.some(pair)
+        }
+        Option.none
+    }
+    fn primary(self: &Self, sources: &[usize], old: &schema.Schema, next: &schema.Schema) -> u8 {
+        const count = old.keys(self.pair.old)
+        early count != next.keys(self.pair.next) => map.Reason.primary.raw()
+        for spot in 0..count {
+            const left = slot(old.key(self.pair.old, spot))
+            const right = slot(next.key(self.pair.next, spot))
+            early right >= sources.len() || sources[right] != left => map.Reason.primary.raw()
+        }
+        map.Reason.none.raw()
+    }
+    fn step(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> u8 {
+        const kind = steps.kind(self.spot)
+        early kind == plan.Kind.field.raw() => self.field(old, next, steps)
+        self.value(old, next, steps)
+    }
+    fn rules(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> u8 {
+        for spot in 0..steps.count() {
+            const kind = steps.kind(spot)
+            early kind == plan.Kind.table.raw() => continue
+            const found = switch self.lookup(steps.first(spot), old, next) {
+                Option.none => reason(kind)
+                Option.some(pair) => (Build { spot, slot: kind.as<usize>(), pair, out: map.open() }).step(old, next, steps)
+            }
+            early found != map.Reason.none.raw() => found
+        }
+        map.Reason.none.raw()
+    }
+    fn field(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> u8 {
+        const from = steps.second(self.spot)
+        const into = steps.third(self.spot)
+        early order.rank(from, into) == 0 => map.Reason.rename.raw()
+        const left = slot(map.member(self.pair.old, from, old))
+        const right = slot(map.member(self.pair.next, into, next))
+        early left == none || right == none => map.Reason.rename.raw()
+        for prior in 0..self.spot {
+            early steps.kind(prior) != plan.Kind.field.raw() => continue
+            early !self.owns(steps.first(prior), old, next) => continue
+            early order.rank(steps.second(prior), from) == 0 => map.Reason.rename.raw()
+            early order.rank(steps.third(prior), into) == 0 => map.Reason.rename.raw()
+        }
+        map.Reason.none.raw()
+    }
+    fn value(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> u8 {
+        const name = steps.second(self.spot)
+        const picked = slot(map.member(self.pair.next, name, next))
+        early picked == none => map.Reason.value.raw()
+        const good = switch next.column(self.pair.next, picked) {
+            Option.none => false
+            Option.some(spec) => switch steps.value(self.spot) {
+                Option.none => false
+                Option.some(got) => spec.check(&got) == field.Status.none.raw()
+            }
+        }
+        early !good => map.Reason.value.raw()
+        for prior in 0..self.spot {
+            early steps.kind(prior) != plan.Kind.fill.raw() => continue
+            early !self.owns(steps.first(prior), old, next) => continue
+            early order.rank(steps.second(prior), name) == 0 => map.Reason.value.raw()
+        }
+        map.Reason.none.raw()
+    }
+    fn fill(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> usize {
+        const raw = switch next.label(self.pair.next, self.slot) {
+            Option.none => field.empty()
+            Option.some(slice) => field.copy(slice)
+        }
+        for spot in 0..steps.count() {
+            early steps.kind(spot) != plan.Kind.fill.raw() => continue
+            early !self.owns(steps.first(spot), old, next) => continue
+            early order.rank(steps.second(spot), &raw) == 0 => spot
+        }
+        none
+    }
+    fn match(self: &Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> Match {
+        const raw = switch old.label(self.pair.old, self.slot) {
+            Option.none => field.empty()
+            Option.some(slice) => field.copy(slice)
+        }
+        let rule = none
+        for spot in 0..steps.count() {
+            early steps.kind(spot) != plan.Kind.field.raw() => continue
+            early !self.owns(steps.first(spot), old, next) || order.rank(steps.second(spot), &raw) != 0 => continue
+            rule = spot
+        }
+        const target = order.pick(rule == none, slot(map.member(self.pair.next, &raw, next)).as<u64>(), slot(map.member(self.pair.next, steps.third(rule), next)).as<u64>()).as<usize>()
+        const goal = target
+        early goal == none => Match { reason: map.Reason.field.raw(), slot: 0, renamed: false }
+        const check = switch old.column(self.pair.old, self.slot) {
+            Option.none => map.Reason.shape.raw()
+            Option.some(left) => switch next.column(self.pair.next, goal) {
+                Option.none => map.Reason.shape.raw()
+                Option.some(right) => self.pair.check(left, right)
+            }
+        }
+        early check != map.Reason.none.raw() => Match { reason: check, slot: 0, renamed: false }
+        Match { reason: map.Reason.none.raw(), slot: goal, renamed: rule != none }
+    }
+    fn push(self: Self, prior: usize, rule: usize, next: &schema.Schema) -> map.Map {
+        early prior != none && rule != none => map.reject(map.Reason.value.raw())
+        const can = allow(self.pair.next, self.slot, next)
+        const held = self.out
+        early prior != none => held.slot(map.Mode.copy.raw(), prior)
+        const added = held.summary().fields + 1
+        early rule != none => grow(held, added, map.Mode.fill.raw(), rule)
+        early !can => map.reject(map.Reason.missing.raw())
+        grow(held, added, map.Mode.null.raw(), 0)
+    }
+    fn table(self: Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> map.Map {
+        const pair = self.pair
+        const prior = old.count(pair.old)
+        const total = next.count(pair.next)
+        let sources = List.filled(total, none)
+        let renames = self.out.summary().renames
+        let moved = pair.old != pair.next || prior != total
+        for lane in 0..prior {
+            const probe = Build { spot: self.spot, slot: lane, pair, out: map.open() }
+            const found = probe.match(old, next, steps)
+            early found.reason != map.Reason.none.raw() => map.reject(found.reason)
+            early sources[found.slot] != none => map.reject(map.Reason.rename.raw())
+            sources[found.slot] = lane
+            renames += order.pick(found.renamed, 1, 0).as<usize>()
+            moved = moved || found.slot != lane
+        }
+        const bad = self.primary(&sources, old, next)
+        early bad != map.Reason.none.raw() => map.reject(bad)
+        const spot = self.spot
+        const begin = self.out.used()
+        const held = self.out
+        let out = held.mark(spot, moved, begin)
+        const base = out.summary()
+        out = out.set(map.Summary { renames, ..base })
+        for lane in 0..total {
+            const probe = Build { spot, slot: lane, pair, out: map.open() }
+            const rule = probe.fill(old, next, steps)
+            out = (Build { spot, slot: lane, pair, out }).push(sources[lane], rule, next)
+            early !out.good() => map.reject(out.reason)
+        }
+        out
+    }
+    fn finish(self: Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> map.Map {
+        const bad = self.rules(old, next, steps)
+        early bad != map.Reason.none.raw() => map.reject(bad)
+        let out = self.out
+        for spot in 0..out.total() {
+            const found = switch out.table(spot) {
+                Option.none => pair(0)
+                Option.some(item) => item
+            }
+            early found.old == 0 => map.reject(map.Reason.shape.raw())
+            out = (Build { spot, slot: 0, pair: found, out }).table(old, next, steps)
+            early !out.good() => map.reject(out.reason)
+        }
+        out
+    }
+}
+
+Resolver : Self {
+    fn clean(self: Self, model: &schema.Schema) -> bool {
+        early self.marker != 0 || !model.valid() => false
+        early model.claims("entity_id") || model.claims("scope_id") || model.claims("revision") => false
+        early model.claims("created_at") || model.claims("created_by") => false
+        !model.claims("updated_at") && !model.claims("updated_by") && !model.claims("expected_revision")
+    }
+    fn verify(self: Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> u8 {
+        early self.marker != 0 => map.Reason.shape.raw()
+        for spot in 0..steps.count() {
+            early steps.kind(spot) != plan.Kind.table.raw() => continue
+            const from = steps.first(spot)
+            const into = steps.second(spot)
+            early order.rank(from, into) == 0 => map.Reason.rename.raw()
+            for prior in 0..spot {
+                early check(prior, from, steps, true) || check(prior, into, steps, false) => map.Reason.rename.raw()
+            }
+            early code(map.locate(from, old)) == 0 || code(map.locate(into, next)) == 0 => map.Reason.rename.raw()
+        }
+        map.Reason.none.raw()
+    }
+    pub fn build(self: Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> map.Map {
+        early !self.clean(next) => map.reject(map.Reason.shape.raw())
+        const bad = self.verify(old, next, steps)
+        early bad != map.Reason.none.raw() => map.reject(bad)
+        const base = self.tables(old, next, steps)
+        early !base.good() => map.reject(base.reason)
+        (Build { spot: 0, slot: 0, pair: pair(0), out: base }).finish(old, next, steps)
+    }
+    fn tables(self: Self, old: &schema.Schema, next: &schema.Schema, steps: &plan.Plan) -> map.Map {
+        early self.marker != 0 => map.reject(map.Reason.shape.raw())
+        let out = map.open()
+        let renames: usize = 0
+        for spot in 0..old.stats().tables {
+            const table = code(old.table(spot))
+            const raw = switch old.title(table) {
+                Option.none => field.empty()
+                Option.some(item) => field.copy(item)
+            }
+            const hit = renamed(&raw, steps)
+            const chosen = slot(hit)
+            early chosen == none && targeted(&raw, steps) => map.reject(map.Reason.rename.raw())
+            renames += order.pick(chosen != none, 1, 0).as<usize>()
+            const goal = switch hit {
+                Option.none => code(map.locate(&raw, next))
+                Option.some(rule) => code(map.locate(steps.second(rule), next))
+            }
+            early goal == 0 => map.reject(map.Reason.table.raw())
+            out = out.push(map.Table { old: table, next: goal, dirty: table != goal, start: 0 })
+        }
+        const added = next.stats().tables - old.stats().tables
+        const base = out.summary()
+        out.set(map.Summary { tables: added, renames, ..base })
+    }
+}

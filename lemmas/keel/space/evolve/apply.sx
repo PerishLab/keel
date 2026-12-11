@@ -1,0 +1,258 @@
+import keel.root.command.{entry, stamp}
+import keel.root.engine.kernel
+import keel.root.gate.scope
+import keel.root.journal.writer
+import keel.root.view.{cursor, prefix, snapshot}
+import keel.seal
+import keel.space.epoch
+import keel.space.evolve.{catalog, diff, history, map, plan, shift}
+import keel.space.model.{field, key, link, record, schema, store}
+import keel.tree.order
+
+enum Size: usize {
+    pair = 2
+    lead = 3
+}
+
+Size : Copy {}
+
+pub struct Receipt {
+    pub status: u8
+    pub verdict: u8
+    pub reason: u8
+    pub epoch: u64
+    pub lsn: u64
+    pub rows: u64
+}
+
+Receipt : Copy {}
+
+pub struct Request {
+    pub actor: [u8; 32]
+    pub seal: List<u8>
+    pub next: List<u8>
+}
+
+struct Runner {
+    old: schema.Schema
+    next: schema.Schema
+    state: map.Map
+}
+
+struct Walk {
+    runner: Runner
+    snap: snapshot.Snapshot
+}
+
+struct Note {
+    epoch: u64
+    lsn: u64
+    mark: stamp.Stamp
+    prior: seal.Sum
+    next: seal.Sum
+}
+
+Note : Copy {}
+
+struct Packet {
+    seal: List<u8>
+    fresh: List<u8>
+    prior: List<u8>
+    next: List<u8>
+}
+
+struct Job {
+    meta: Note
+    packet: Packet
+}
+
+pub fn reject(status: u8, verdict: u8, reason: u8, epoch: u64) -> Receipt {
+    Receipt { status, verdict, reason, epoch, lsn: 0, rows: 0 }
+}
+
+fn reason(status: u8) -> u8 {
+    early status == catalog.Status.empty.raw() => map.Reason.unsealed.raw()
+    early status == catalog.Status.version.raw() => map.Reason.version.raw()
+    map.Reason.corrupt.raw()
+}
+
+fn fault(status: u8) -> u8 {
+    early status == catalog.Status.empty.raw() => scope.Status.unsealed.raw()
+    early status == catalog.Status.version.raw() => scope.Status.version.raw()
+    early status == catalog.Status.fault.raw() => field.Status.fault.raw()
+    field.Status.corrupt.raw()
+}
+
+fn changes(item: map.Summary) -> u32 {
+    (item.tables + item.fields + item.added + item.dropped + item.links).as<u32>()
+}
+
+fn origin(table: u16, state: &map.Map) -> u16 {
+    switch state.origin(table) {
+        Option.none => 0
+        Option.some(got) => got.old
+    }
+}
+
+fn start(scan: &var cursor.Cursor, store: &var writer.Store) -> u64 {
+    scan.first(&var store.ring, &var store.disk)
+}
+
+fn next(scan: &var cursor.Cursor, store: &var writer.Store) -> u64 {
+    scan.next(&var store.ring, &var store.disk)
+}
+
+Runner : Self {
+    fn project(self: &Self, item: &shift.Frame, steps: &plan.Plan) -> Option<shift.Row> {
+        early item.full.len() <= scope.width + Size.lead.raw() => Option.none
+        const lead = field.copy(&item.full[..scope.width])
+        const inner = &item.full[scope.width..]
+        const table = key.read(inner, 1, Size.pair.raw()).as<u16>()
+        const primary = &inner[Size.lead.raw()..]
+        const pair = self.state.forward(table)?
+        const prior = record.unpack(&self.old, table, item.slice())?
+        const source = shift.Source { pair, count: self.next.count(pair.next), prior }
+        const built = source.project(&self.state, steps)?
+        const check = built.key(&self.next, pair.next)?
+        early order.rank(&check, primary) != 0 => Option.none
+        Option.some(shift.Row { pair, taken: self.old.has(pair.next), lead, primary: field.copy(primary), record: built })
+    }
+    fn expand(self: &Self, stage: shift.Stage, item: &shift.Frame, built: &shift.Row) -> shift.Stage {
+        const fresh = switch built.record.pack(&self.next, built.pair.next) {
+            Option.none => field.empty()
+            Option.some(raw) => raw
+        }
+        early fresh.len() < Size.lead.raw() => shift.fail(field.Status.fault.raw())
+        stage.row(item, built, &fresh).marks(built, &self.state, &self.next)
+    }
+    fn route(self: &Self, spot: usize, row: &shift.Row) -> Option<shift.Probe> {
+        const item = self.state.route(spot)?
+        early item.action != map.Action.build.raw() || item.source != row.pair.next => Option.none
+        const spec = self.next.route(item.code)?
+        const extracted = link.extract(spec, &self.next, &row.record, &row.primary)
+        Option.some(shift.Probe { target: origin(spec.target, &self.state), lead: field.copy(&row.lead), primary: field.copy(&row.primary), out: extracted })
+    }
+    fn other(self: &Self, stage: shift.Stage, item: &shift.Frame) -> shift.Stage {
+        early item.full.len() <= scope.width => shift.fail(field.Status.corrupt.raw())
+        const tag = item.full[scope.width]
+        early tag == key.Space.unique.raw() || tag == key.Space.index.raw() => stage.index(&item.full, &self.state)
+        early tag == key.Space.link.raw() => stage.edge(item, &self.state)
+        early tag == scope.Space.control.raw() => stage.head(item, &self.state, &self.old)
+        shift.fail(field.Status.corrupt.raw())
+    }
+}
+
+Walk : Self {
+    fn routes(self: &Self, stage: shift.Stage, row: &shift.Row, engine: &var kernel.Engine) -> shift.Stage {
+        let out = stage
+        for spot in 0..self.runner.state.routes() {
+            early !out.good() => break
+            const check = switch self.runner.state.route(spot) {
+                Option.none => false
+                Option.some(item) => item.action == map.Action.build.raw() && item.source == row.pair.next
+            }
+            early !check => continue
+            out = switch self.runner.route(spot, row) {
+                Option.none => shift.fail(field.Status.fault.raw())
+                Option.some(probe) => probe.wire(out, &self.snap, engine)
+            }
+        }
+        out
+    }
+    fn project(self: &Self, item: &shift.Frame, steps: &plan.Plan) -> Option<shift.Row> {
+        early item.full.len() <= scope.width || item.full[scope.width] != key.Space.row.raw() => Option.none
+        self.runner.project(item, steps)
+    }
+    fn drain(self: &Self, opened: cursor.Cursor, steps: &plan.Plan, engine: &var kernel.Engine) -> shift.Stage {
+        let scan = opened
+        let out = shift.open()
+        let tone = start(&var scan, &var engine.store)
+        loop {
+            early tone != order.Tone.pass.raw() || !out.good() => break
+            const full = field.copy(scan.key())
+            const raw = scan.value()
+            const item = shift.Frame { full, body: field.copy(raw), size: raw.len() }
+            out = switch self.project(&item, steps) {
+                Option.none => self.runner.other(out, &item)
+                Option.some(built) => self.routes(self.runner.expand(out, &item, &built), &built, engine)
+            }
+            early !out.good() => break
+            tone = next(&var scan, &var engine.store)
+        }
+        early !out.good() => out
+        early tone != order.Tone.miss.raw() => shift.fail(field.Status.fault.raw())
+        out
+    }
+    fn run(self: Self, steps: &plan.Plan, engine: &var kernel.Engine) -> shift.Stage {
+        let held = self
+        const head = [scope.Space.data.raw(); 1]
+        const out = switch cursor.open(&held.snap, prefix.from(&head)) {
+            Option.none => shift.fail(field.Status.fault.raw())
+            Option.some(opened) => held.drain(opened, steps, engine)
+        }
+        early engine.release(&var held.snap) != epoch.Status.none => shift.fail(field.Status.fault.raw())
+        out
+    }
+}
+
+Job : Self {
+    fn assemble(self: &Self, stage: &shift.Stage, item: history.Record) -> Option<entry.Batch> {
+        let batch = stage.merge()?
+        const mark = scope.slot(scope.Space.seal, 0)
+        batch = batch.push(entry.Kind.equal.raw(), &mark, &self.packet.seal)?
+        batch = batch.push(entry.Kind.put.raw(), &mark, &self.packet.fresh)?
+        const book = scope.slot(scope.Space.catalog, 0)
+        batch = batch.push(entry.Kind.equal.raw(), &book, &self.packet.prior)?
+        batch = batch.push(entry.Kind.put.raw(), &book, &self.packet.next)?
+        history.frame(item, batch)
+    }
+    fn write(self: &Self, stage: &shift.Stage, summary: map.Summary, engine: &var kernel.Engine) -> Receipt {
+        const prior = self.meta.epoch - 1
+        early !stage.good() => reject(stage.status, diff.Verdict.forward.raw(), map.Reason.none.raw(), prior)
+        const item = history.Entry { epoch: self.meta.epoch, lsn: self.meta.lsn, time: self.meta.mark.time, actor: self.meta.mark.actor, prior: self.meta.prior, next: self.meta.next }
+        const stats = history.Stats { rows: stage.rows, renames: summary.renames.as<u32>(), changes: changes(summary) }
+        switch self.assemble(stage, history.Record { entry: item, stats }) {
+            Option.none => reject(field.Status.bound.raw(), diff.Verdict.forward.raw(), map.Reason.none.raw(), prior)
+            Option.some(batch) => {
+                const report = engine.write(self.meta.mark, &batch)
+                early report.pass() && report.summary.applied == 1 => Receipt { status: field.Status.none.raw(), verdict: diff.Verdict.forward.raw(), reason: map.Reason.none.raw(), epoch: self.meta.epoch, lsn: report.summary.tail, rows: stage.rows }
+                reject(store.translate(report.code(0)), diff.Verdict.forward.raw(), map.Reason.none.raw(), prior)
+            }
+        }
+    }
+    fn execute(self: &Self, runner: Runner, steps: &plan.Plan, engine: &var kernel.Engine) -> Receipt {
+        const summary = runner.state.summary()
+        const done = switch engine.snapshot() {
+            Option.none => shift.fail(field.Status.fault.raw())
+            Option.some(snap) => (Walk { runner, snap }).run(steps, engine)
+        }
+        self.write(&done, summary, engine)
+    }
+}
+
+Request : Self {
+    pub fn run(self: &Self, target: &schema.Schema, steps: &plan.Plan, engine: &var kernel.Engine) -> Receipt {
+        const loaded = catalog.read(0, engine)
+        early loaded.status != catalog.Status.none.raw() => reject(fault(loaded.status), diff.Verdict.fault.raw(), reason(loaded.status), 0)
+        const resolved = diff.open(0).analyze(&loaded.catalog, target, steps)
+        const verdict = resolved.report.verdict
+        const prior = loaded.catalog.epoch
+        early verdict == diff.Verdict.same.raw() => Receipt { status: field.Status.none.raw(), verdict, reason: map.Reason.none.raw(), epoch: prior, lsn: 0, rows: 0 }
+        early verdict != diff.Verdict.forward.raw() => reject(field.Status.shape.raw(), verdict, resolved.report.reason, prior)
+        const packed = switch catalog.pack(prior + 1, loaded.catalog.digest, target) {
+            Option.none => field.empty()
+            Option.some(raw) => raw
+        }
+        const checked = catalog.unpack(&packed)
+        early checked.status != catalog.Status.none.raw() => reject(field.Status.fault.raw(), diff.Verdict.fault.raw(), map.Reason.shape.raw(), prior)
+        const mark = switch scope.mark(self.actor, engine) {
+            Option.none => stamp.empty()
+            Option.some(got) => got
+        }
+        early mark.time == 0 => reject(field.Status.bound.raw(), diff.Verdict.fault.raw(), map.Reason.none.raw(), prior)
+        const meta = Note { epoch: prior + 1, lsn: engine.water().lsn + 1, mark, prior: loaded.catalog.digest, next: resolved.report.target }
+        const packet = Packet { seal: field.copy(&self.seal), fresh: field.copy(&self.next), prior: field.copy(loaded.slice()), next: packed }
+        const runner = Runner { old: loaded.catalog.model, next: checked.catalog.model, state: resolved.plan }
+        (Job { meta, packet }).execute(runner, steps, engine)
+    }
+}

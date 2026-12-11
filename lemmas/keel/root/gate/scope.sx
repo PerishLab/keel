@@ -13,6 +13,8 @@ pub enum Space: u8 {
     seal = 129
     audit = 130
     control = 131
+    catalog = 132
+    history = 133
 }
 
 Space : Copy {}
@@ -23,6 +25,7 @@ pub enum Status: u8 {
     sealed = 15
     mismatch = 16
     reserved = 17
+    version = 18
 }
 
 Status : Copy {}
@@ -32,6 +35,12 @@ pub fn head(domain: &[u8; 32]) -> List<u8> {
     out[0] = Space.data.raw()
     key.paste(&var out, start, domain)
     out
+}
+
+pub fn header(table: u16, primary: &[u8]) -> List<u8> {
+    const base = key.row(table, primary)
+    const lead = [Space.control.raw(); 1]
+    prefix.join(&lead, &base)
 }
 
 pub fn slot(space: Space, value: u64) -> List<u8> {

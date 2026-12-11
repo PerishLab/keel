@@ -4,6 +4,7 @@ import keel.root.gate.{actor, scope}
 import keel.root.view.snapshot
 import keel.seal
 import keel.space.epoch
+import keel.space.evolve.{catalog, codec, history}
 import keel.space.model.{field, key, schema}
 import keel.tree.order
 
@@ -39,11 +40,11 @@ pub struct State {
     pub record: Option<Seal>
 }
 
-fn stop(status: u8) -> State {
+pub fn stop(status: u8) -> State {
     State { status, record: Option.none }
 }
 
-fn pack(item: Seal) -> List<u8> {
+pub fn pack(item: Seal) -> List<u8> {
     let raw = List.filled(Slot.width.raw(), blank)
     key.paste(&var raw, Slot.identity.raw(), &item.estate)
     key.paste(&var raw, Slot.owner.raw(), &item.root)
@@ -66,31 +67,45 @@ fn unpack(raw: &[u8]) -> Option<Seal> {
     Option.some(Seal { estate, root, time: tick, model })
 }
 
-pub fn read(digest: seal.Sum, engine: &var kernel.Engine) -> State {
-    const target = scope.slot(scope.Space.seal, 0)
-    const current = switch engine.snapshot() {
-        Option.none => stop(field.Status.fault.raw())
-        Option.some(snap) => inspect(&target, snap, engine)
+fn check(item: Seal, raw: &[u8]) -> State {
+    const loaded = catalog.unpack(raw)
+    early loaded.status == catalog.Status.version.raw() => stop(scope.Status.version.raw())
+    early loaded.status != catalog.Status.none.raw() => stop(field.Status.corrupt.raw())
+    early !catalog.match(item.model.main, item.model.twin, loaded.catalog.digest.main, loaded.catalog.digest.twin) => stop(field.Status.corrupt.raw())
+    State { status: scope.Status.sealed.raw(), record: Option.some(item) }
+}
+
+fn inspect(slot: u64, snap: snapshot.Snapshot, engine: &var kernel.Engine) -> State {
+    let held = snap
+    const target = scope.slot(scope.Space.seal, slot)
+    const book = scope.slot(scope.Space.catalog, slot)
+    const got = engine.read(&held, &target)
+    const saved = engine.read(&held, &book)
+    early engine.release(&var held) != epoch.Status.none => stop(field.Status.fault.raw())
+    early got.tone == order.Tone.miss.raw() && saved.tone == order.Tone.miss.raw() && engine.water().lsn == 0 => stop(scope.Status.unsealed.raw())
+    early got.tone != order.Tone.pass.raw() || saved.tone != order.Tone.pass.raw() => stop(field.Status.corrupt.raw())
+    switch unpack(got.slice()) {
+        Option.none => stop(field.Status.corrupt.raw())
+        Option.some(item) => check(item, saved.slice())
     }
+}
+
+pub fn load(slot: u64, engine: &var kernel.Engine) -> State {
+    switch engine.snapshot() {
+        Option.none => stop(field.Status.fault.raw())
+        Option.some(snap) => inspect(slot, snap, engine)
+    }
+}
+
+pub fn read(digest: seal.Sum, engine: &var kernel.Engine) -> State {
+    const current = load(0, engine)
     const status = current.status
     switch current.record {
         Option.none => stop(status)
         Option.some(item) => {
-            early item.model.main != digest.main || item.model.twin != digest.twin => stop(scope.Status.mismatch.raw())
+            early !catalog.match(item.model.main, item.model.twin, digest.main, digest.twin) => stop(scope.Status.mismatch.raw())
             State { status: scope.Status.sealed.raw(), record: Option.some(item) }
         }
-    }
-}
-
-fn inspect(target: &[u8], snap: snapshot.Snapshot, engine: &var kernel.Engine) -> State {
-    let held = snap
-    const got = engine.read(&held, target)
-    early engine.release(&var held) != epoch.Status.none => stop(field.Status.fault.raw())
-    early got.tone == order.Tone.miss.raw() && engine.water().lsn == 0 => stop(scope.Status.unsealed.raw())
-    early got.tone != order.Tone.pass.raw() => stop(field.Status.corrupt.raw())
-    switch unpack(got.slice()) {
-        Option.none => stop(field.Status.corrupt.raw())
-        Option.some(item) => State { status: scope.Status.sealed.raw(), record: Option.some(item) }
     }
 }
 
@@ -106,7 +121,7 @@ pub fn boot(request: &Bootstrap, model: &schema.Schema, engine: &var kernel.Engi
     const claim = request.root.claims()
     early !claim.core => stop(scope.Status.denied.raw())
     early !clean(claim, model) => stop(scope.Status.reserved.raw())
-    const digest = model.digest()
+    const digest = codec.packer().digest(model)
     const current = read(digest, engine)
     const status = current.status
     switch current.record {
@@ -117,7 +132,7 @@ pub fn boot(request: &Bootstrap, model: &schema.Schema, engine: &var kernel.Engi
         }
         Option.none => {
             early status != scope.Status.unsealed.raw() => stop(status)
-            (Rite { claim, model: digest }).start(engine)
+            (Rite { claim, model: digest }).start(model, engine)
         }
     }
 }
@@ -128,22 +143,30 @@ struct Rite {
 }
 
 Rite : Self {
-    fn start(self: Self, engine: &var kernel.Engine) -> State {
-        switch self.run(engine) {
+    fn start(self: Self, model: &schema.Schema, engine: &var kernel.Engine) -> State {
+        switch self.run(model, engine) {
             Option.none => stop(field.Status.fault.raw())
             Option.some(done) => done
         }
     }
-    fn run(self: Self, engine: &var kernel.Engine) -> Option<State> {
+    fn run(self: Self, model: &schema.Schema, engine: &var kernel.Engine) -> Option<State> {
         const mark = scope.mark(self.claim.actor, engine)?
-        self.write(mark, engine)
+        self.write(mark, model, engine)
     }
-    fn write(self: Self, mark: stamp.Stamp, engine: &var kernel.Engine) -> Option<State> {
+    fn write(self: Self, mark: stamp.Stamp, model: &schema.Schema, engine: &var kernel.Engine) -> Option<State> {
+        const empty = seal.Sum { main: 0, twin: 0 }
         const item = Seal { estate: self.claim.estate, root: self.claim.actor, time: mark.time, model: self.model }
         const target = scope.slot(scope.Space.seal, 0)
+        const book = scope.slot(scope.Space.catalog, 0)
         const body = pack(item)
-        const test = entry.open().absent(&target)?
-        const list = test.push(entry.Kind.put.raw(), &target, &body)?
+        const saved = catalog.pack(1, empty, model)?
+        let list = entry.open().absent(&target)?
+        list = list.push(entry.Kind.put.raw(), &target, &body)?
+        list = list.absent(&book)?
+        list = list.push(entry.Kind.put.raw(), &book, &saved)?
+        const note = history.Entry { epoch: 1, lsn: engine.water().lsn + 1, time: mark.time, actor: self.claim.actor, prior: empty, next: self.model }
+        const stats = history.Stats { rows: 0, renames: 0, changes: 0 }
+        list = history.frame(history.Record { entry: note, stats }, list)?
         const done = engine.write(mark, &list)
         early !done.pass() => Option.some(stop(field.Status.fault.raw()))
         Option.some(State { status: field.Status.none.raw(), record: Option.some(item) })

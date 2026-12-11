@@ -1,0 +1,323 @@
+import keel.space.model.{field, key, schema}
+import keel.tree.order
+
+const zero: u64 = 0
+const floor: usize = 64
+
+pub enum Reason: u8 {
+    none = 0
+    prior = 1
+    shape = 2
+    table = 3
+    field = 4
+    narrow = 5
+    null = 6
+    primary = 7
+    missing = 8
+    value = 9
+    rename = 10
+    link = 11
+    version = 12
+    corrupt = 13
+    unsealed = 14
+}
+
+Reason : Copy {}
+
+pub enum Mode: u64 {
+    copy = 1
+    fill = 2
+    null = 3
+}
+
+Mode : Copy {}
+
+pub enum Action: u64 {
+    drop = 1
+    build = 2
+}
+
+Action : Copy {}
+
+enum Lane: usize {
+    first = 0
+    second = 1
+    third = 2
+    fourth = 3
+}
+
+Lane : Copy {}
+
+enum Head: usize {
+    count = 0
+    tables = 1
+    fields = 2
+    added = 3
+    dropped = 4
+    renames = 5
+    links = 6
+    base = 8
+}
+
+Head : Copy {}
+
+enum Span: usize {
+    pair = 2
+    quad = 4
+}
+
+Span : Copy {}
+
+pub struct Summary {
+    pub tables: usize
+    pub fields: usize
+    pub added: usize
+    pub dropped: usize
+    pub renames: usize
+    pub links: usize
+}
+
+Summary : Copy {}
+
+pub struct Table {
+    pub old: u16
+    pub next: u16
+    pub dirty: bool
+    pub start: usize
+}
+
+Table : Copy {}
+
+pub struct Slot {
+    pub mode: u64
+    pub value: usize
+}
+
+Slot : Copy {}
+
+pub struct Mark {
+    pub action: u64
+    pub table: u16
+    pub code: u16
+    pub unique: bool
+}
+
+Mark : Copy {}
+
+pub struct Route {
+    pub action: u64
+    pub code: u16
+    pub source: u16
+    pub target: u16
+}
+
+Route : Copy {}
+
+pub struct Map {
+    pub reason: u8
+    tables: List<u64>
+    fields: List<u64>
+    indexes: List<u64>
+    links: List<u64>
+}
+
+pub fn summary(tables: usize) -> Summary {
+    Summary { tables, fields: 0, added: 0, dropped: 0, renames: 0, links: 0 }
+}
+
+pub fn open() -> Map {
+    Map {
+        reason: Reason.none.raw(),
+        tables: List.filled(floor, zero),
+        fields: List.filled(floor, zero),
+        indexes: List.filled(floor, zero),
+        links: List.filled(floor, zero),
+    }
+}
+
+pub fn reject(reason: u8) -> Map {
+    let out = open()
+    out.reason = reason
+    out
+}
+
+pub fn locate(name: &[u8], model: &schema.Schema) -> Option<u16> {
+    for spot in 0..model.stats().tables {
+        const code = model.table(spot)?
+        const title = model.title(code)?
+        early order.rank(title, name) == 0 => Option.some(code)
+    }
+    Option.none
+}
+
+pub fn member(table: u16, name: &[u8], model: &schema.Schema) -> Option<usize> {
+    for slot in 0..model.count(table) {
+        const label = model.label(table, slot)?
+        early order.rank(label, name) == 0 => Option.some(slot)
+    }
+    Option.none
+}
+
+Table : Self {
+    pub fn check(self: Self, old: field.Field, next: field.Field) -> u8 {
+        early self.old == 0 || self.next == 0 => Reason.shape.raw()
+        early old.kind != next.kind => Reason.narrow.raw()
+        early old.optional && !next.optional => Reason.null.raw()
+        early old.kind == field.Kind.fixed.raw() && old.width != next.width => Reason.narrow.raw()
+        early old.kind == field.Kind.text.raw() || old.kind == field.Kind.bytes.raw() => span(old.width, next.width)
+        early old.kind == field.Kind.code.raw() => choice(old.width, next.width)
+        Reason.none.raw()
+    }
+}
+
+fn span(old: usize, next: usize) -> u8 {
+    const left = order.pick(old == 0, field.ceiling.as<u64>(), old.as<u64>())
+    const right = order.pick(next == 0, field.ceiling.as<u64>(), next.as<u64>())
+    early right < left => Reason.narrow.raw()
+    Reason.none.raw()
+}
+
+fn choice(old: usize, next: usize) -> u8 {
+    early old == 0 && next > 0 => Reason.narrow.raw()
+    early old > 0 && next > 0 && next < old => Reason.narrow.raw()
+    Reason.none.raw()
+}
+
+Map : Self {
+    pub fn good(self: &Self) -> bool {
+        self.reason == Reason.none.raw()
+    }
+    pub fn total(self: &Self) -> usize {
+        self.tables[0].as<usize>()
+    }
+    pub fn marks(self: &Self) -> usize {
+        self.indexes[0].as<usize>()
+    }
+    pub fn routes(self: &Self) -> usize {
+        self.links[0].as<usize>()
+    }
+    pub fn summary(self: &Self) -> Summary {
+        Summary {
+            tables: self.tables[Head.tables.raw()].as<usize>(),
+            fields: self.tables[Head.fields.raw()].as<usize>(),
+            added: self.tables[Head.added.raw()].as<usize>(),
+            dropped: self.tables[Head.dropped.raw()].as<usize>(),
+            renames: self.tables[Head.renames.raw()].as<usize>(),
+            links: self.tables[Head.links.raw()].as<usize>(),
+        }
+    }
+    pub fn set(self: Self, item: Summary) -> Map {
+        let out = self
+        out.tables[Head.tables.raw()] = item.tables.as<u64>()
+        out.tables[Head.fields.raw()] = item.fields.as<u64>()
+        out.tables[Head.added.raw()] = item.added.as<u64>()
+        out.tables[Head.dropped.raw()] = item.dropped.as<u64>()
+        out.tables[Head.renames.raw()] = item.renames.as<u64>()
+        out.tables[Head.links.raw()] = item.links.as<u64>()
+        out
+    }
+    pub fn push(self: Self, item: Table) -> Map {
+        let out = self
+        const count = out.tables[Head.count.raw()].as<usize>()
+        const row: [u64; 4] = [item.old.as<u64>(), item.next.as<u64>(), order.pick(item.dirty, 1, 0), item.start.as<u64>()]
+        out.tables = key.store(&out.tables, Head.base.raw() + count * Span.quad.raw(), &row)
+        out.tables[Head.count.raw()] = (count + 1).as<u64>()
+        out
+    }
+    pub fn mark(self: Self, slot: usize, changed: bool, start: usize) -> Map {
+        let out = self
+        const at = Head.base.raw() + slot * Span.quad.raw()
+        out.tables[at + Lane.third.raw()] = order.pick(changed, 1, 0)
+        out.tables[at + Lane.fourth.raw()] = start.as<u64>()
+        out
+    }
+    pub fn used(self: &Self) -> usize {
+        self.fields[0].as<usize>()
+    }
+    pub fn slot(self: Self, mode: u64, value: usize) -> Map {
+        let out = self
+        const count = out.fields[0].as<usize>()
+        const row: [u64; 2] = [mode, value.as<u64>()]
+        out.fields = key.store(&out.fields, 1 + count * Span.pair.raw(), &row)
+        out.fields[0] = (count + 1).as<u64>()
+        out
+    }
+    pub fn index(self: Self, item: Mark) -> Map {
+        let out = self
+        const count = out.indexes[0].as<usize>()
+        const row: [u64; 4] = [item.action, item.table.as<u64>(), item.code.as<u64>(), order.pick(item.unique, 1, 0)]
+        out.indexes = key.store(&out.indexes, 1 + count * Span.quad.raw(), &row)
+        out.indexes[0] = (count + 1).as<u64>()
+        out
+    }
+    pub fn edge(self: Self, item: Route) -> Map {
+        let out = self
+        const count = out.links[0].as<usize>()
+        const row: [u64; 4] = [item.action, item.code.as<u64>(), item.source.as<u64>(), item.target.as<u64>()]
+        out.links = key.store(&out.links, 1 + count * Span.quad.raw(), &row)
+        out.links[0] = (count + 1).as<u64>()
+        out
+    }
+    pub fn table(self: &Self, spot: usize) -> Option<Table> {
+        early spot >= self.total() => Option.none
+        const at = Head.base.raw() + spot * Span.quad.raw()
+        Option.some(Table { old: self.tables[at].as<u16>(), next: self.tables[at + Lane.second.raw()].as<u16>(), dirty: self.tables[at + Lane.third.raw()] != 0, start: self.tables[at + Lane.fourth.raw()].as<usize>() })
+    }
+    pub fn forward(self: &Self, old: u16) -> Option<Table> {
+        for spot in 0..self.total() {
+            const item = self.table(spot)?
+            early item.old == old => Option.some(item)
+        }
+        Option.none
+    }
+    pub fn origin(self: &Self, next: u16) -> Option<Table> {
+        for spot in 0..self.total() {
+            const item = self.table(spot)?
+            early item.next == next => Option.some(item)
+        }
+        Option.none
+    }
+    pub fn field(self: &Self, start: usize, offset: usize) -> Option<Slot> {
+        const spot = start + offset
+        early spot >= self.used() => Option.none
+        const at = 1 + spot * Span.pair.raw()
+        Option.some(Slot { mode: self.fields[at], value: self.fields[at + Lane.second.raw()].as<usize>() })
+    }
+    pub fn mapped(self: &Self, item: Table, old: usize, count: usize) -> Option<usize> {
+        for spot in 0..count {
+            const entry = self.field(item.start, spot)?
+            early entry.mode == Mode.copy.raw() && entry.value == old => Option.some(spot)
+        }
+        Option.none
+    }
+    pub fn entry(self: &Self, spot: usize) -> Option<Mark> {
+        early spot >= self.marks() => Option.none
+        const at = 1 + spot * Span.quad.raw()
+        Option.some(Mark { action: self.indexes[at], table: self.indexes[at + Lane.second.raw()].as<u16>(), code: self.indexes[at + Lane.third.raw()].as<u16>(), unique: self.indexes[at + Lane.fourth.raw()] != 0 })
+    }
+    pub fn route(self: &Self, spot: usize) -> Option<Route> {
+        early spot >= self.routes() => Option.none
+        const at = 1 + spot * Span.quad.raw()
+        Option.some(Route { action: self.links[at], code: self.links[at + Lane.second.raw()].as<u16>(), source: self.links[at + Lane.third.raw()].as<u16>(), target: self.links[at + Lane.fourth.raw()].as<u16>() })
+    }
+    pub fn drops(self: &Self, table: u16, code: u16) -> bool {
+        for spot in 0..self.marks() {
+            const hit = switch self.entry(spot) {
+                Option.none => false
+                Option.some(item) => item.action == Action.drop.raw() && item.table == table && item.code == code
+            }
+            early hit => true
+        }
+        false
+    }
+    pub fn cuts(self: &Self, code: u16) -> bool {
+        for spot in 0..self.routes() {
+            const hit = switch self.route(spot) {
+                Option.none => false
+                Option.some(item) => item.action == Action.drop.raw() && item.code == code
+            }
+            early hit => true
+        }
+        false
+    }
+}

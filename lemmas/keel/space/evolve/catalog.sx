@@ -1,0 +1,159 @@
+import keel.root.engine.kernel
+import keel.root.gate.scope
+import keel.root.view.snapshot
+import keel.seal
+import keel.space.epoch
+import keel.space.evolve.codec
+import keel.space.model.{field, key, schema}
+import keel.tree.order
+
+pub const magic: u64 = 0x474154434c45454b
+pub const format: u32 = 1
+pub const header: usize = 64
+pub const trailer: usize = 16
+const blank: u8 = 0
+
+enum Unit: usize {
+    short = 2
+    wide = 4
+    word = 8
+}
+
+Unit : Copy {}
+
+enum Spot: usize {
+    magic = 0
+    format = 8
+    tables = 12
+    indexes = 14
+    links = 16
+    pad = 18
+    epoch = 20
+    first = 28
+    second = 36
+    main = 44
+    twin = 52
+    body = 60
+}
+
+Spot : Copy {}
+
+pub enum Status: u8 {
+    none = 0
+    empty = 1
+    version = 2
+    corrupt = 3
+    fault = 4
+}
+
+Status : Copy {}
+
+pub struct Catalog {
+    pub format: u32
+    pub epoch: u64
+    pub parent: seal.Sum
+    pub digest: seal.Sum
+    pub model: schema.Schema
+}
+
+pub struct Loaded {
+    pub status: u8
+    pub catalog: Catalog
+    raw: List<u8>
+    size: usize
+}
+
+pub fn fail(status: u8) -> Loaded {
+    const empty = seal.Sum { main: 0, twin: 0 }
+    const idle = Catalog { format: 0, epoch: 0, parent: empty, digest: empty, model: schema.open() }
+    Loaded { status, catalog: idle, raw: field.empty(), size: 0 }
+}
+
+pub fn match(left: u64, right: u64, main: u64, twin: u64) -> bool {
+    left == main && right == twin
+}
+
+pub fn pack(epoch: u64, parent: seal.Sum, model: &schema.Schema) -> Option<List<u8>> {
+    early epoch == 0 || !model.valid() => Option.none
+    const body = codec.packer().encode(model)?
+    const sum = seal.digest(&body, &body[..0])
+    const counts = model.stats()
+    const total = header + body.len() + trailer
+    let raw = List.filled(total, blank)
+    key.write(&var raw, Spot.magic.raw(), magic, Unit.word.raw())
+    key.write(&var raw, Spot.format.raw(), format.as<u64>(), Unit.wide.raw())
+    key.write(&var raw, Spot.tables.raw(), counts.tables.as<u64>(), Unit.short.raw())
+    key.write(&var raw, Spot.indexes.raw(), counts.indexes.as<u64>(), Unit.short.raw())
+    key.write(&var raw, Spot.links.raw(), counts.links.as<u64>(), Unit.short.raw())
+    key.write(&var raw, Spot.epoch.raw(), epoch, Unit.word.raw())
+    key.write(&var raw, Spot.first.raw(), parent.main, Unit.word.raw())
+    key.write(&var raw, Spot.second.raw(), parent.twin, Unit.word.raw())
+    key.write(&var raw, Spot.main.raw(), sum.main, Unit.word.raw())
+    key.write(&var raw, Spot.twin.raw(), sum.twin, Unit.word.raw())
+    key.write(&var raw, Spot.body.raw(), body.len().as<u64>(), Unit.wide.raw())
+    key.paste(&var raw, header, &body)
+    const edge = header + body.len()
+    const check = seal.digest(&raw[..edge], &raw[..0])
+    key.write(&var raw, edge, check.main, Unit.word.raw())
+    key.write(&var raw, edge + Unit.word.raw(), check.twin, Unit.word.raw())
+    Option.some(raw)
+}
+
+pub fn unpack(raw: &[u8]) -> Loaded {
+    early raw.len() < header + trailer => fail(Status.corrupt.raw())
+    early key.read(raw, Spot.magic.raw(), Unit.word.raw()) != magic => fail(Status.corrupt.raw())
+    const version = key.read(raw, Spot.format.raw(), Unit.wide.raw()).as<u32>()
+    early version == 0 => fail(Status.corrupt.raw())
+    early version > format => fail(Status.version.raw())
+    const span = key.read(raw, Spot.body.raw(), Unit.wide.raw()).as<usize>()
+    early header + span + trailer != raw.len() => fail(Status.corrupt.raw())
+    early key.read(raw, Spot.pad.raw(), Unit.short.raw()) != 0 => fail(Status.corrupt.raw())
+    const edge = header + span
+    const check = seal.digest(&raw[..edge], &raw[..0])
+    const saved = seal.Sum { main: key.read(raw, edge, Unit.word.raw()), twin: key.read(raw, edge + Unit.word.raw(), Unit.word.raw()) }
+    early !match(check.main, check.twin, saved.main, saved.twin) => fail(Status.corrupt.raw())
+    const epoch = key.read(raw, Spot.epoch.raw(), Unit.word.raw())
+    const parent = seal.Sum { main: key.read(raw, Spot.first.raw(), Unit.word.raw()), twin: key.read(raw, Spot.second.raw(), Unit.word.raw()) }
+    const want = seal.Sum { main: key.read(raw, Spot.main.raw(), Unit.word.raw()), twin: key.read(raw, Spot.twin.raw(), Unit.word.raw()) }
+    early epoch == 0 || (epoch == 1 && !match(parent.main, parent.twin, 0, 0)) => fail(Status.corrupt.raw())
+    const body = &raw[header..edge]
+    const sum = seal.digest(body, &body[..0])
+    early !match(sum.main, sum.twin, want.main, want.twin) => fail(Status.corrupt.raw())
+    const counts = codec.Counts {
+        tables: key.read(raw, Spot.tables.raw(), Unit.short.raw()).as<usize>(),
+        indexes: key.read(raw, Spot.indexes.raw(), Unit.short.raw()).as<usize>(),
+        links: key.read(raw, Spot.links.raw(), Unit.short.raw()).as<usize>(),
+    }
+    switch codec.decode(body, counts) {
+        Option.none => fail(Status.corrupt.raw())
+        Option.some(out) => {
+            const built = codec.packer().digest(&out.model)
+            early out.at != body.len() || !out.model.valid() || !match(built.main, built.twin, want.main, want.twin) => fail(Status.corrupt.raw())
+            const item = Catalog { format: version, epoch, parent, digest: want, model: out.model }
+            Loaded { status: Status.none.raw(), catalog: item, raw: field.copy(raw), size: raw.len() }
+        }
+    }
+}
+
+fn inspect(slot: u64, snap: snapshot.Snapshot, engine: &var kernel.Engine) -> Loaded {
+    let held = snap
+    const target = scope.slot(scope.Space.catalog, slot)
+    const got = engine.read(&held, &target)
+    early engine.release(&var held) != epoch.Status.none => fail(Status.fault.raw())
+    early got.tone == order.Tone.miss.raw() && engine.water().lsn == 0 => fail(Status.empty.raw())
+    early got.tone != order.Tone.pass.raw() => fail(Status.corrupt.raw())
+    unpack(got.slice())
+}
+
+pub fn read(slot: u64, engine: &var kernel.Engine) -> Loaded {
+    switch engine.snapshot() {
+        Option.none => fail(Status.fault.raw())
+        Option.some(snap) => inspect(slot, snap, engine)
+    }
+}
+
+Loaded : Self {
+    pub fn slice(self: &Self) -> &[u8] {
+        &self.raw[..self.size]
+    }
+}

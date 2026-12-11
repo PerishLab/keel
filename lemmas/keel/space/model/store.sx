@@ -62,7 +62,7 @@ pub fn reject(status: u8) -> Receipt {
     Receipt { status, lsn: 0, count: 0 }
 }
 
-fn translate(code: u8) -> u8 {
+pub fn translate(code: u8) -> u8 {
     early code == segment.Status.conflict.raw() => field.Status.conflict.raw()
     early code == segment.Status.bound.raw() => field.Status.bound.raw()
     field.Status.fault.raw()
