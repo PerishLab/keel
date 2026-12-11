@@ -1,0 +1,80 @@
+import keel.tree.order
+
+pub enum Kind: u8 {
+    open = 0
+    included = 1
+    excluded = 2
+}
+
+Kind : Copy {}
+
+const blank: u8 = 0
+
+pub struct Bound {
+    pub kind: u8
+    pub size: usize
+    data: List<u8>
+}
+
+fn fill(bytes: &[u8]) -> List<u8> {
+    early bytes.len() == 0 => List.filled(1, blank)
+    let out = List.filled(bytes.len(), blank)
+    (&var out[..bytes.len()]).copy(bytes)
+    out
+}
+
+pub fn open() -> Bound {
+    Bound {
+        kind: Kind.open.raw(),
+        size: 0,
+        data: List.filled(1, blank),
+    }
+}
+
+pub fn included(bytes: &[u8]) -> Bound {
+    Bound {
+        kind: Kind.included.raw(),
+        size: bytes.len(),
+        data: fill(bytes),
+    }
+}
+
+pub fn excluded(bytes: &[u8]) -> Bound {
+    Bound {
+        kind: Kind.excluded.raw(),
+        size: bytes.len(),
+        data: fill(bytes),
+    }
+}
+
+Bound : Self {
+    pub fn slice(self: &Self) -> &[u8] {
+        &self.data[..self.size]
+    }
+    pub fn clone(self: &Self) -> Bound {
+        Bound {
+            kind: self.kind,
+            size: self.size,
+            data: fill(self.slice()),
+        }
+    }
+    pub fn valid(self: &Self) -> bool {
+        early self.kind > Kind.excluded.raw() => false
+        early self.kind == Kind.open.raw() && self.size != 0 => false
+        self.size <= self.data.len()
+    }
+    pub fn below(self: &Self, key: &[u8]) -> bool {
+        early self.kind == Kind.open.raw() => true
+        const sign = order.rank(key, self.slice())
+        early self.kind == Kind.included.raw() => sign >= 0
+        early self.kind == Kind.excluded.raw() => sign > 0
+        false
+    }
+    pub fn above(self: &Self, key: &[u8]) -> bool {
+        early self.kind == Kind.open.raw() => true
+        const sign = order.rank(key, self.slice())
+        early self.kind == Kind.included.raw() => sign <= 0
+        early self.kind == Kind.excluded.raw() => sign < 0
+        false
+    }
+}

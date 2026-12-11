@@ -248,4 +248,7 @@ Pool : Self {
     pub fn count(self: &Self) -> usize {
         self.deck.count()
     }
+    pub fn pinned(self: &Self) -> usize {
+        self.deck.pinned()
+    }
 }
