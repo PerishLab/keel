@@ -147,6 +147,16 @@ Deck : Self {
         self.table.pin[index] = 1
         self.table.warm[index] = 1
     }
+    pub fn wipe(self: &var Self, index: usize) {
+        self.table.state[index] = empty
+        self.table.pin[index] = 0
+        self.table.warm[index] = blank
+        self.table.role[index] = 0
+        self.table.used[index] = 0
+        self.table.page[index] = 0
+        self.line.epoch[index] = 0
+        self.line.lsn[index] = 0
+    }
     pub fn at(self: &Self, key: u64) -> Option<usize> {
         let found: Option<usize> = Option.none
         for index in 0..self.limit() {

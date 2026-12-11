@@ -50,17 +50,17 @@ Graft : Self {
     }
     fn length(self: &Self, bin: &frame.Bin, index: u64) -> usize {
         const source = self.source(index)
-        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.stem.raw()].as<usize>()
+        early source == order.Bound.fresh.raw() => bin.stage.span
         branch.Spot { index: source.as<usize>() }.length(&bin.body)
     }
     fn glyph(self: &Self, bin: &frame.Bin, index: u64, at: usize) -> u8 {
         const source = self.source(index)
-        early source == order.Bound.fresh.raw() => bin.memo[order.Desk.stem.raw() + at]
+        early source == order.Bound.fresh.raw() => bin.stage.deck.stem[at]
         branch.Spot { index: source.as<usize>() }.glyph(&bin.body, at)
     }
     fn fresh(self: &Self, bin: &var frame.Bin, length: usize) -> usize {
         early self.mode > 3 || length == 0 => 0
-        (&var bin.hold[..length]).copy(&bin.memo[order.Desk.stem.raw()..order.Desk.stem.raw() + length])
+        (&var bin.hold[..length]).copy(&bin.stage.deck.stem[..length])
         length
     }
     fn pull(self: &Self, bin: &var frame.Bin, index: u64) -> usize {
@@ -72,7 +72,7 @@ Graft : Self {
     fn stash(self: &Self, bin: &var frame.Bin, index: u64) -> usize {
         const length = self.pull(bin, index)
         early length == 0 => 0
-        (&var bin.memo[order.Desk.scratch.raw()..order.Desk.scratch.raw() + length]).copy(&bin.hold[..length])
+        (&var bin.stage.deck.key[..length]).copy(&bin.hold[..length])
         length
     }
     fn prefix(self: &Self, bin: &var frame.Bin) -> usize {
@@ -83,7 +83,7 @@ Graft : Self {
         let live = true
         loop {
             early !live || index >= length || index >= last => break
-            live = bin.memo[order.Desk.scratch.raw() + index] == bin.hold[index]
+            live = bin.stage.deck.key[index] == bin.hold[index]
             early !live => continue
             index += 1
         }
@@ -155,7 +155,7 @@ Graft : Self {
     }
     fn plant(self: &Self, bin: &var frame.Bin, prefix: usize) {
         early self.mode > 3 || prefix == 0
-        (&var bin.peer[8..8 + prefix]).copy(&bin.memo[order.Desk.scratch.raw()..order.Desk.scratch.raw() + prefix])
+        (&var bin.peer[8..8 + prefix]).copy(&bin.stage.deck.key[..prefix])
     }
     fn etch(self: &Self, bin: &var frame.Bin, index: u64, at: usize) {
         const prefix = order.prefix(&bin.peer)
@@ -197,24 +197,20 @@ Graft : Self {
         seal.write(&var bin.peer, 0, count.as<u64>(), 2)
         seal.write(&var bin.peer, 4, end.as<u64>(), 2)
         seal.write(&var bin.peer, 6, order.Bound.inner.raw(), 2)
-        bin.path[frame.Lane.pick.raw()] = 1
-        bin.path[frame.Lane.used.raw()] = bin.peer.len().as<u64>()
         order.Tone.pass.raw()
     }
     pub fn quote(self: &Self, bin: &var frame.Bin, index: u64) -> u64 {
         const length = self.pull(bin, index)
-        const target = order.Desk.scratch.raw() + 1024
-        leaf.paste(&var bin.memo[target..], &bin.hold, length)
-        bin.path[frame.Lane.note.raw()] = length.as<u64>()
+        leaf.paste(&var bin.stage.deck.data, &bin.hold, length)
+        bin.stage.pair.mark = length
         order.Tone.pass.raw()
     }
     pub fn restore(self: &Self, bin: &var frame.Bin) -> u64 {
         early self.mode > 3 => order.Tone.fault.raw()
-        const length = bin.path[frame.Lane.note.raw()].as<usize>()
-        const from = order.Desk.scratch.raw() + 1024
-        leaf.paste(&var bin.hold, &bin.memo[from..], length)
-        leaf.paste(&var bin.memo[order.Desk.stem.raw()..], &bin.hold, length)
-        bin.path[frame.Lane.stem.raw()] = length.as<u64>()
+        const length = bin.stage.pair.mark
+        leaf.paste(&var bin.hold, &bin.stage.deck.data, length)
+        leaf.paste(&var bin.stage.deck.stem, &bin.hold, length)
+        bin.stage.span = length
         order.Tone.pass.raw()
     }
 }

@@ -103,80 +103,75 @@ Twin : Self {
 
 Edit : Self {
     fn store(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        bin.path[frame.Lane.kind.raw()] = self.kind
-        bin.path[frame.Lane.pick.raw()] = 1
-        bin.path[frame.Lane.used.raw()] = bin.peer.len().as<u64>()
+        bin.stage.bank.kind = self.kind
         bin.mint(disk, ring)
     }
-    fn parent(self: &Self, bin: &frame.Bin, depth: u64) -> u64 {
+    fn parent(self: &Self, bin: &frame.Bin, depth: usize) -> u64 {
         early depth == 0 || self.kind == 0 => 0
-        order.slot(bin.path[frame.Lane.node.raw() + (depth - 1).as<usize>()])
+        bin.trace.slots[depth - 1]
     }
     fn head(self: &Self, bin: &var frame.Bin, index: usize) -> u64 {
         early self.kind == 0 => order.Tone.fault.raw()
-        bin.path[frame.Lane.head.raw()] = leaf.Spot { index }.head(&bin.body)
+        bin.stage.item.head = leaf.Spot { index }.head(&bin.body)
         order.Tone.pass.raw()
     }
     fn pull(self: &Self, bin: &var frame.Bin, index: usize) -> u64 {
         const spot = leaf.Spot { index }
-        bin.path[frame.Lane.count.raw()] = spot.quote(&bin.body, &var bin.memo[order.Desk.origin.raw()..]).as<u64>()
+        bin.stage.item.span = spot.quote(&bin.body, &var bin.stage.deck.key)
         const kind = spot.mode(&bin.body)
         const total = spot.total(&bin.body)
-        bin.path[frame.Lane.mode.raw()] = kind
-        bin.path[frame.Lane.room.raw()] = total
+        bin.stage.item.mode = kind
+        bin.stage.item.size = total.as<usize>()
         early kind == 1 => self.head(bin, index)
         early total == 0 => order.Tone.pass.raw()
-        const got = spot.pour(&bin.body, &var bin.memo[order.Desk.data.raw()..])
+        const got = spot.pour(&bin.body, &var bin.stage.deck.data)
         early got.as<u64>() != total => order.Tone.fault.raw()
         order.Tone.pass.raw()
     }
     fn revert(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        bin.path[frame.Lane.kind.raw()] = self.kind
+        bin.stage.bank.kind = self.kind
         bin.flush(disk, ring)
     }
     fn borrow(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        const old = bin.path[frame.Lane.prior.raw()]
-        const mate = bin.path[frame.Lane.mate.raw()]
-        const side = bin.path[frame.Lane.side.raw()]
-        const seam = bin.path[frame.Lane.seam.raw()]
+        const pair = bin.stage.pair
         const total = order.count(&bin.body).as<u64>()
         early total < 2 => self.revert(bin, disk, ring)
-        const pick = order.pick(side == 0, total - 1, 0)
-        const mark = order.pick(side == 0, total - 1, 1)
-        const stem = leaf.Spot { index: mark.as<usize>() }.quote(&bin.body, &var bin.memo[order.Desk.stem.raw()..])
-        bin.path[frame.Lane.stem.raw()] = stem.as<u64>()
+        const pick = order.pick(pair.side == 0, total - 1, 0)
+        const mark = order.pick(pair.side == 0, total - 1, 1)
+        const stem = leaf.Spot { index: mark.as<usize>() }.quote(&bin.body, &var bin.stage.deck.stem)
+        bin.stage.span = stem
         early self.pull(bin, pick.as<usize>()) != order.Tone.pass.raw() => order.Tone.fault.raw()
-        leaf.paste(&var bin.body, &bin.memo[order.Desk.park.raw()..], bin.body.len())
+        leaf.paste(&var bin.body, &bin.stage.deck.park, bin.body.len())
         const count = order.count(&bin.body).as<u64>()
-        const at = order.pick(side == 0, 0, count)
+        const at = order.pick(pair.side == 0, 0, count)
         const built = split.Plan { mode: 0, at, from: 0, till: count + 1 }.build(bin)
         early built == order.Tone.full.raw() => self.revert(bin, disk, ring)
         early built != order.Tone.pass.raw() => built
         const fresh = self.store(bin, disk, ring)
         early fresh == meta.none => order.Tone.full.raw()
-        const view = frame.load(ring, disk, mate, &var bin.body)
+        const view = frame.load(ring, disk, pair.mate, &var bin.body)
         early view.tone != order.Tone.pass.raw() => view.tone
         const trim = split.Plan { mode: 2, at: pick, from: 0, till: total - 1 }.build(bin)
         early trim != order.Tone.pass.raw() => trim
         const other = self.store(bin, disk, ring)
         early other == meta.none => order.Tone.full.raw()
-        bin.mark(old, mate)
-        const left = order.pick(side == 0, other, fresh)
-        const right = order.pick(side == 0, fresh, other)
-        bin.signal(frame.Move { join: 1, seat: seam, cover: left, live: right })
+        bin.mark(pair.prior, pair.mate)
+        const left = order.pick(pair.side == 0, other, fresh)
+        const right = order.pick(pair.side == 0, fresh, other)
+        bin.signal(order.Move { join: 1, seat: pair.seam, cover: left, live: right, done: 0, grow: 0 })
     }
     fn retry(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        bin.restore(bin.path[frame.Lane.side.raw()])
+        bin.restore(bin.stage.pair.side)
         self.borrow(bin, disk, ring)
     }
     fn lean(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        const depth = bin.path[frame.Lane.depth.raw()]
-        const old = order.base(bin.path[frame.Lane.node.raw() + depth.as<usize>()])
+        const depth = bin.trace.depth
+        const old = bin.trace.pages[depth]
         const at = self.parent(bin, depth)
-        const width = bin.path[frame.Lane.width.raw()].as<usize>()
+        const width = bin.width()
         const used = order.used(&bin.peer)
-        leaf.paste(&var bin.memo[order.Desk.park.raw()..], &bin.peer, bin.peer.len())
-        const above = order.base(bin.path[frame.Lane.node.raw() + (depth - 1).as<usize>()])
+        leaf.paste(&var bin.stage.deck.park, &bin.peer, bin.peer.len())
+        const above = bin.trace.pages[depth - 1]
         const top = frame.load(ring, disk, above, &var bin.body)
         early top.tone != order.Tone.pass.raw() => top.tone
         early top.role != frame.branch() || top.used != bin.body.len().as<u64>() => order.Tone.fault.raw()
@@ -189,11 +184,7 @@ Edit : Self {
         early view.tone != order.Tone.pass.raw() => view.tone
         early view.role != frame.leaf() || view.used != bin.body.len().as<u64>() => order.Tone.fault.raw()
         early leaf.check(&bin.body) != order.Tone.pass.raw() => order.Tone.fault.raw()
-        bin.path[frame.Lane.prior.raw()] = old
-        bin.path[frame.Lane.mate.raw()] = mate
-        bin.path[frame.Lane.slot.raw()] = at
-        bin.path[frame.Lane.seam.raw()] = seam
-        bin.path[frame.Lane.side.raw()] = side
+        bin.seat(order.Mate { prior: old, mate, slot: at, seam, side, mark: 0 })
         const join = order.count(&bin.body) <= 2 || used + order.used(&bin.body) <= order.high(width)
         early !join => self.borrow(bin, disk, ring)
         bin.align(side)
@@ -203,14 +194,14 @@ Edit : Self {
         const page = self.store(bin, disk, ring)
         early page == meta.none => order.Tone.full.raw()
         bin.mark(old, mate)
-        bin.signal(frame.Move { join: 3, seat: seam, cover: page, live: 0 })
+        bin.signal(order.Move { join: 3, seat: seam, cover: page, live: 0, done: 0, grow: 0 })
     }
     fn draft(self: &Self, bin: &frame.Bin) -> split.Plan {
-        const found = bin.path[frame.Lane.found.raw()]
-        const mark = bin.path[frame.Lane.mark.raw()]
+        const found = bin.trace.found.as<u64>()
+        const mark = bin.trace.slots[bin.trace.depth]
         const tally = order.count(&bin.body).as<u64>()
         early self.kind == 0 => split.Plan { mode: 0, at: 0, from: 0, till: 0 }
-        early bin.path[frame.Lane.verb.raw()] == 2 => split.Plan { mode: 2, at: mark, from: 0, till: tally - 1 }
+        early bin.stage.item.verb == 2 => split.Plan { mode: 2, at: mark, from: 0, till: tally - 1 }
         split.Plan { mode: found, at: mark, from: 0, till: tally + 1 - found }
     }
     fn burst(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
@@ -226,9 +217,9 @@ Edit : Self {
         early second != order.Tone.pass.raw() => second
         const right = self.store(bin, disk, ring)
         early right == meta.none => order.Tone.full.raw()
-        const depth = bin.path[frame.Lane.depth.raw()]
-        bin.mark(order.base(bin.path[frame.Lane.node.raw() + depth.as<usize>()]), meta.none)
-        bin.signal(frame.Move { join: 2, seat: self.parent(bin, depth), cover: left, live: right })
+        const depth = bin.trace.depth
+        bin.mark(bin.trace.pages[depth], meta.none)
+        bin.signal(order.Move { join: 2, seat: self.parent(bin, depth), cover: left, live: right, done: 0, grow: 0 })
     }
     fn blank(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
         const built = split.Plan { mode: 0, at: 0, from: 0, till: 1 }.build(bin)
@@ -243,53 +234,53 @@ Edit : Self {
         bin.finish(meta.none)
     }
     fn run(self: &Self, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-        const verb = bin.path[frame.Lane.verb.raw()]
+        const verb = bin.stage.item.verb
         early verb == 1 && bin.root == meta.none => self.blank(bin, disk, ring)
         const plan = self.draft(bin)
-        const depth = bin.path[frame.Lane.depth.raw()]
-        const old = order.base(bin.path[frame.Lane.node.raw() + depth.as<usize>()])
+        const depth = bin.trace.depth
+        const old = bin.trace.pages[depth]
         early plan.till == 0 && depth == 0 => self.clear(bin, old)
         const built = plan.build(bin)
         early built == order.Tone.full.raw() => self.burst(bin, disk, ring)
         early built != order.Tone.pass.raw() => built
-        const width = bin.path[frame.Lane.width.raw()].as<usize>()
+        const width = bin.width()
         const low = plan.till == 0 || order.used(&bin.peer) < order.low(width)
         early verb == 2 && depth > 0 && low => self.lean(bin, disk, ring)
         const page = self.store(bin, disk, ring)
         early page == meta.none => order.Tone.full.raw()
         bin.mark(old, meta.none)
         early depth == 0 => bin.finish(page)
-        bin.signal(frame.Move { join: 0, seat: self.parent(bin, depth), cover: page, live: 0 })
+        bin.signal(order.Move { join: 0, seat: self.parent(bin, depth), cover: page, live: 0, done: 0, grow: 0 })
     }
 }
 
 pub fn apply(clock: &var epoch.Epoch, bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
-    const verb = bin.path[frame.Lane.verb.raw()]
-    early verb == 2 && bin.root != meta.none && bin.path[frame.Lane.found.raw()] == 0 => order.Tone.miss.raw()
-    const old = bin.root != meta.none && bin.path[frame.Lane.found.raw()] == 1
-    const mark = order.pick(old, bin.path[frame.Lane.mark.raw()], 0).as<usize>()
+    const verb = bin.stage.item.verb
+    early verb == 2 && bin.root != meta.none && bin.trace.found == 0 => order.Tone.miss.raw()
+    const old = bin.root != meta.none && bin.trace.found != 0
+    const mark = order.pick(old, bin.trace.slots[bin.trace.depth], 0).as<usize>()
     let step = order.pick(old && leaf.Spot { index: mark }.mode(&bin.body) == 1, 1, 0)
     let drop = order.Tone.pass.raw()
     loop {
         early step == 0 => break
         const spot = leaf.Spot { index: mark }
-        bin.path[frame.Lane.link.raw()] = spot.head(&bin.body)
-        bin.path[frame.Lane.stem.raw()] = spot.total(&bin.body)
-        bin.path[frame.Lane.side.raw()] = 1
+        bin.stage.pair.prior = spot.head(&bin.body)
+        bin.stage.pair.mate = spot.total(&bin.body)
+        bin.stage.pair.side = 1
         drop = chain.run(bin, disk, ring, clock)
         step = 0
     }
     early drop != order.Tone.pass.raw() => drop
-    let fill = order.pick(verb == 1 && bin.path[frame.Lane.mode.raw()] == 1, 1, 0)
+    let fill = order.pick(verb == 1 && bin.stage.item.mode == 1, 1, 0)
     let wrote = order.Tone.pass.raw()
     loop {
         early fill == 0 => break
-        bin.path[frame.Lane.side.raw()] = 2
+        bin.stage.pair.side = 2
         wrote = chain.run(bin, disk, ring, clock)
         fill = 0
     }
     early wrote != order.Tone.pass.raw() => wrote
-    bin.stage(clock)
+    bin.claim(clock)
     const tone = Edit { kind: frame.leaf() }.run(bin, disk, ring)
     bin.settle(clock, tone)
 }

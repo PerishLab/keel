@@ -26,20 +26,20 @@ Plan : Self {
     }
     fn length(self: &Self, bin: &frame.Bin, slot: u64) -> usize {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.count.raw()].as<usize>()
+        early source == order.Bound.fresh.raw() => bin.stage.item.span
         const spot = leaf.Spot { index: source.as<usize>() }
         spot.length(&bin.body)
     }
     fn glyph(self: &Self, bin: &frame.Bin, slot: u64, at: usize) -> u8 {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() => bin.memo[at]
+        early source == order.Bound.fresh.raw() => bin.stage.deck.key[at]
         const spot = leaf.Spot { index: source.as<usize>() }
         spot.glyph(&bin.body, at)
     }
     fn fresh(self: &Self, bin: &var frame.Bin, length: usize) -> usize {
         early self.mode > 3 => 0
         early length == 0 => 0
-        (&var bin.hold[..length]).copy(&bin.memo[..length])
+        (&var bin.hold[..length]).copy(&bin.stage.deck.key[..length])
         length
     }
     fn pull(self: &Self, bin: &var frame.Bin, slot: u64) -> usize {
@@ -66,8 +66,8 @@ Plan : Self {
     }
     fn pay(self: &Self, bin: &frame.Bin, slot: u64) -> usize {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() && bin.path[frame.Lane.mode.raw()] == 1 => 8
-        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.room.raw()].as<usize>()
+        early source == order.Bound.fresh.raw() && bin.stage.item.mode == 1 => 8
+        early source == order.Bound.fresh.raw() => bin.stage.item.size
         const spot = leaf.Spot { index: source.as<usize>() }
         early spot.mode(&bin.body) == 1 => 8
         spot.total(&bin.body).as<usize>()
@@ -138,14 +138,14 @@ Plan : Self {
         0
     }
     fn paste(self: &Self, bin: &var frame.Bin, at: usize) {
-        const size = bin.path[frame.Lane.room.raw()].as<usize>()
+        const size = bin.stage.item.size
         early self.mode > 3
         early size == 0
-        (&var bin.peer[at..at + size]).copy(&bin.memo[order.Desk.data.raw()..order.Desk.data.raw() + size])
+        (&var bin.peer[at..at + size]).copy(&bin.stage.deck.data[..size])
     }
     fn pour(self: &Self, bin: &var frame.Bin, slot: u64, at: usize) {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() && bin.path[frame.Lane.mode.raw()] == 1 => seal.write(&var bin.peer, at, bin.path[frame.Lane.head.raw()], 8)
+        early source == order.Bound.fresh.raw() && bin.stage.item.mode == 1 => seal.write(&var bin.peer, at, bin.stage.item.head, 8)
         early source == order.Bound.fresh.raw() => self.paste(bin, at)
         const spot = leaf.Spot { index: source.as<usize>() }
         early spot.mode(&bin.body) == 1 => seal.write(&var bin.peer, at, spot.head(&bin.body), 8)
@@ -155,13 +155,13 @@ Plan : Self {
     }
     fn mode(self: &Self, bin: &frame.Bin, slot: u64) -> u64 {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.mode.raw()]
+        early source == order.Bound.fresh.raw() => bin.stage.item.mode
         const spot = leaf.Spot { index: source.as<usize>() }
         spot.mode(&bin.body)
     }
     fn size(self: &Self, bin: &frame.Bin, slot: u64) -> u64 {
         const source = self.origin(slot)
-        early source == order.Bound.fresh.raw() => bin.path[frame.Lane.room.raw()]
+        early source == order.Bound.fresh.raw() => bin.stage.item.size.as<u64>()
         const spot = leaf.Spot { index: source.as<usize>() }
         spot.total(&bin.body)
     }
@@ -214,19 +214,17 @@ Plan : Self {
         const count = (self.till - self.from).as<usize>()
         early end + count * 2 > bin.peer.len() => order.Tone.full.raw()
         self.emit(bin, prefix, end)
-        bin.path[frame.Lane.pick.raw()] = 1
-        bin.path[frame.Lane.used.raw()] = bin.peer.len().as<u64>()
         order.Tone.pass.raw()
     }
     fn keep(self: &Self, bin: &var frame.Bin, length: usize) {
         early self.mode > 3
         early length == 0
-        (&var bin.memo[order.Desk.stem.raw()..order.Desk.stem.raw() + length]).copy(&bin.hold[..length])
+        (&var bin.stage.deck.stem[..length]).copy(&bin.hold[..length])
     }
     pub fn quote(self: &Self, bin: &var frame.Bin, index: u64) -> u64 {
         const length = self.pull(bin, index)
         self.keep(bin, length)
-        bin.path[frame.Lane.stem.raw()] = length.as<u64>()
+        bin.stage.span = length
         order.Tone.pass.raw()
     }
 }

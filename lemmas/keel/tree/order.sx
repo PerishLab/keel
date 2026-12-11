@@ -27,16 +27,54 @@ pub enum Floor: u64 {
 Floor : Copy {}
 
 pub enum Desk: usize {
-    origin = 0
-    data = 1024
-    stem = 33792
-    scratch = 34816
-    park = 36864
-    memo = 53248
     hop = 24
 }
 
 Desk : Copy {}
+
+pub struct Item {
+    pub verb: u64
+    pub span: usize
+    pub size: usize
+    pub mode: u64
+    pub head: u64
+    pub age: u64
+}
+
+Item : Copy {}
+
+pub struct Bank {
+    pub fresh: u64
+    pub spare: u64
+    pub spent: u64
+    pub waste: u64
+    pub scrap: u64
+    pub kind: u64
+}
+
+Bank : Copy {}
+
+pub struct Move {
+    pub join: u64
+    pub seat: u64
+    pub cover: u64
+    pub live: u64
+    pub done: u8
+    pub grow: u8
+}
+
+Move : Copy {}
+
+pub struct Mate {
+    pub prior: u64
+    pub mate: u64
+    pub slot: u64
+    pub seam: u64
+    pub side: u64
+    pub mark: usize
+}
+
+Mate : Copy {}
 
 pub fn cap(width: usize) -> usize {
     page.limit(width)
@@ -83,18 +121,6 @@ pub fn least(left: usize, right: usize) -> usize {
 pub fn pick(flag: bool, left: u64, right: u64) -> u64 {
     early flag => left
     right
-}
-
-pub fn pack(page: u64, slot: u64) -> u64 {
-    (slot << 48) | page
-}
-
-pub fn base(word: u64) -> u64 {
-    word & 0x0000ffffffffffff
-}
-
-pub fn slot(word: u64) -> u64 {
-    word >> 48
 }
 
 pub fn count(body: &[u8]) -> usize {

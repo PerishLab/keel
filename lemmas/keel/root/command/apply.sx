@@ -141,18 +141,6 @@ fn copy(raw: &[u8]) -> List<u8> {
     out
 }
 
-fn stub() -> frame.Bin {
-    const zero: u64 = 0
-    frame.Bin {
-        body: List.filled(1, blank),
-        peer: List.filled(1, blank),
-        hold: List.filled(1, blank),
-        memo: List.filled(1, blank),
-        path: List.filled(1, zero),
-        root: meta.none,
-    }
-}
-
 fn seat(verb: u64, key: &[u8], value: &[u8], bin: &var frame.Bin) -> u8 {
     const armed = bin.arm(verb, key, value)
     early armed != order.Tone.pass.raw() => reply.map(armed)
@@ -221,10 +209,10 @@ Runner : Self {
         }
         early checked.status != reply.Status.applied.raw() => reply.reject(checked.status, 0, checked.index, water)
         let bin = switch frame.open(self.width) {
-            Option.none => stub()
+            Option.none => frame.stub()
             Option.some(built) => built
         }
-        early bin.path.len() < 512 => reply.reject(reply.Status.fault.raw(), 0, 0, water)
+        early bin.body.len() <= 1 => reply.reject(reply.Status.fault.raw(), 0, 0, water)
         const prior = pages.tally().allocated
         const queued = pages.pending()
         const next = water.epoch + 1
