@@ -1,0 +1,295 @@
+import keel.{page, place, pool, slot}
+import keel.root.meta
+import keel.space.epoch
+import keel.tree.order
+
+pub enum Lane: usize {
+    age = 0
+    kind = 1
+    pick = 2
+    used = 3
+    count = 4
+    room = 5
+    mode = 6
+    head = 7
+    free = 8
+    limit = 9
+    depth = 10
+    width = 11
+    stem = 12
+    link = 13
+    side = 14
+    note = 15
+    prior = 16
+    mate = 17
+    slot = 18
+    seam = 19
+    fresh = 20
+    spare = 21
+    spent = 22
+    waste = 23
+    verb = 24
+    found = 25
+    mark = 26
+    seat = 27
+    cover = 28
+    live = 29
+    flow = 30
+    join = 31
+    node = 32
+    scrap = 128
+    pile = 400
+}
+
+Lane : Copy {}
+
+const blank: u8 = 0
+
+pub struct View {
+    pub used: u64
+    pub role: u64
+    pub epoch: u64
+    pub tone: u64
+}
+
+View : Copy {}
+
+pub struct Move {
+    pub join: u64
+    pub seat: u64
+    pub cover: u64
+    pub live: u64
+}
+
+Move : Copy {}
+
+pub struct Bin {
+    pub body: List<u8>
+    pub peer: List<u8>
+    pub hold: List<u8>
+    pub memo: List<u8>
+    pub path: List<u64>
+    pub root: u64
+}
+
+fn fail(tone: u64) -> View {
+    View { used: 0, role: 0, epoch: 0, tone }
+}
+
+fn role(code: u64) -> page.Role {
+    switch page.role(code) {
+        Option.some(item) => item
+        Option.none => page.Role.leaf
+    }
+}
+
+pub fn open(span: usize) -> Option<Bin> {
+    early page.limit(span) == 0 => Option.none
+    let path: List<u64> = List.filled(512, 0)
+    early path.len() != 512 => Option.none
+    path[Lane.width.raw()] = span.as<u64>()
+    const memo = order.Desk.memo.raw()
+    let bin = Bin {
+        body: List.filled(page.limit(span), blank),
+        peer: List.filled(page.limit(span), blank),
+        hold: List.filled(page.limit(span), blank),
+        memo: List.filled(memo, blank),
+        path,
+        root: meta.none,
+    }
+    Option.some(bin)
+}
+
+pub fn load(ring: &var pool.Pool, disk: &var place.Place, key: u64, into: &var [u8]) -> View {
+    early key < meta.slots || key == meta.none => fail(order.Tone.fault.raw())
+    const status = ring.fetch(disk, key)
+    early status == slot.Status.corrupt || status == slot.Status.stray => fail(order.Tone.fault.raw())
+    early status != slot.Status.none => fail(order.Tone.lost.raw())
+    const head = ring.head(key)
+    const missing = switch head {
+        Option.none => true
+        Option.some(item) => item.page != key || item.used > into.len()
+    }
+    early missing => release(key, order.Tone.fault.raw(), ring)
+    const item = switch head {
+        Option.none => slot.zero(into.len())
+        Option.some(found) => found
+    }
+    const read = ring.read(key, &var into[..item.used])
+    const drop = ring.unpin(key)
+    early read != slot.Status.none || drop != slot.Status.none => fail(order.Tone.lost.raw())
+    View {
+        used: item.used.as<u64>(),
+        role: page.code(item.role).as<u64>(),
+        epoch: item.epoch,
+        tone: order.Tone.pass.raw(),
+    }
+}
+
+fn release(key: u64, tone: u64, ring: &var pool.Pool) -> View {
+    const drop = ring.unpin(key)
+    early drop != slot.Status.none => fail(order.Tone.lost.raw())
+    fail(tone)
+}
+
+Bin : Self {
+    fn write(self: &Self, ring: &var pool.Pool, key: u64) -> slot.Status {
+        const lane = self.path[Lane.pick.raw()]
+        const span = self.path[Lane.used.raw()].as<usize>()
+        early lane == 0 => ring.write(key, &self.body[..span])
+        early lane == 1 => ring.write(key, &self.peer[..span])
+        ring.write(key, &self.hold[..span])
+    }
+    pub fn store(self: &var Self, disk: &var place.Place, ring: &var pool.Pool, key: u64) -> u64 {
+        early key < meta.slots || key == meta.none => order.Tone.fault.raw()
+        const stamp = page.Stamp {
+            role: role(self.path[Lane.kind.raw()]),
+            page: key,
+            epoch: self.path[Lane.age.raw()],
+            lsn: self.path[Lane.age.raw()],
+        }
+        early ring.create(disk, stamp) != slot.Status.none => order.Tone.lost.raw()
+        const wrote = self.write(ring, key)
+        const drop = ring.unpin(key)
+        early wrote != slot.Status.none || drop != slot.Status.none => order.Tone.lost.raw()
+        order.Tone.pass.raw()
+    }
+    pub fn save(self: &var Self, disk: &var place.Place, ring: &var pool.Pool, clock: &var epoch.Epoch) -> u64 {
+        const found = clock.claim()
+        const key = switch found {
+            Option.none => meta.none
+            Option.some(item) => item
+        }
+        early key == meta.none => meta.none
+        const tone = self.store(disk, ring, key)
+        early tone != order.Tone.pass.raw() => meta.none
+        key
+    }
+    pub fn finish(self: &var Self, page: u64) -> u64 {
+        self.root = page
+        self.path[Lane.flow.raw()] = 1
+        order.Tone.pass.raw()
+    }
+    pub fn signal(self: &var Self, item: Move) -> u64 {
+        self.path[Lane.join.raw()] = item.join
+        self.path[Lane.seat.raw()] = item.seat
+        self.path[Lane.cover.raw()] = item.cover
+        self.path[Lane.live.raw()] = item.live
+        self.path[Lane.flow.raw()] = 0
+        order.Tone.pass.raw()
+    }
+    pub fn align(self: &var Self, side: u64) {
+        const span = self.hold.len()
+        const park = order.Desk.park.raw()
+        early side == 0 => (&var self.hold[..span]).copy(&self.memo[park..park + span])
+        (&var self.hold[..span]).copy(&self.body[..span])
+        (&var self.body[..span]).copy(&self.memo[park..park + span])
+    }
+    pub fn restore(self: &var Self, side: u64) {
+        early side == 0
+        const span = self.body.len()
+        (&var self.body[..span]).copy(&self.hold[..span])
+    }
+    fn take(self: &Self, clock: &var epoch.Epoch) -> u64 {
+        early self.root == 0 && self.path.len() == 0 => meta.none
+        switch clock.claim() {
+            Option.none => meta.none
+            Option.some(item) => item
+        }
+    }
+    pub fn stage(self: &var Self, clock: &var epoch.Epoch) {
+        self.path[Lane.fresh.raw()] = self.take(clock)
+        self.path[Lane.spare.raw()] = self.take(clock)
+        self.path[Lane.spent.raw()] = 0
+        self.path[Lane.waste.raw()] = meta.none
+        self.path[Lane.scrap.raw()] = meta.none
+    }
+    pub fn mint(self: &var Self, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
+        const used = self.path[Lane.spent.raw()]
+        early used >= 2 => meta.none
+        const key = order.pick(used == 0, self.path[Lane.fresh.raw()], self.path[Lane.spare.raw()])
+        early key == meta.none => meta.none
+        self.path[Lane.spent.raw()] = used + 1
+        early self.store(disk, ring, key) != order.Tone.pass.raw() => meta.none
+        key
+    }
+    pub fn mark(self: &var Self, first: u64, second: u64) {
+        self.path[Lane.waste.raw()] = first
+        self.path[Lane.scrap.raw()] = second
+    }
+    pub fn settle(self: &var Self, clock: &var epoch.Epoch, tone: u64) -> u64 {
+        const used = self.path[Lane.spent.raw()]
+        drop(clock, order.pick(used == 0, self.path[Lane.fresh.raw()], meta.none))
+        drop(clock, order.pick(used < 2, self.path[Lane.spare.raw()], meta.none))
+        early tone != order.Tone.pass.raw() => tone
+        early drop(clock, self.path[Lane.waste.raw()]) != order.Tone.pass.raw() => order.Tone.fault.raw()
+        drop(clock, self.path[Lane.scrap.raw()])
+    }
+    pub fn flush(self: &var Self, disk: &var place.Place, ring: &var pool.Pool) -> u64 {
+        const span = self.peer.len()
+        const park = order.Desk.park.raw()
+        (&var self.peer[..span]).copy(&self.memo[park..park + span])
+        self.path[Lane.pick.raw()] = 1
+        self.path[Lane.used.raw()] = span.as<u64>()
+        const page = self.mint(disk, ring)
+        early page == meta.none => order.Tone.full.raw()
+        self.mark(self.path[Lane.prior.raw()], meta.none)
+        self.signal(Move { join: 0, seat: self.path[Lane.slot.raw()], cover: page, live: 0 })
+    }
+    pub fn turn(self: &var Self, root: u64, age: u64) {
+        self.root = root
+        self.path[Lane.age.raw()] = age
+    }
+    pub fn arm(self: &var Self, verb: u64, key: &[u8], value: &[u8]) -> u64 {
+        early verb > 2 => order.Tone.fault.raw()
+        const width = self.path[Lane.width.raw()].as<usize>()
+        early key.len() > order.key(width) || value.len() > order.value(width) => order.Tone.deny.raw()
+        copy(&var self.memo[order.Desk.origin.raw()..], key)
+        copy(&var self.memo[order.Desk.data.raw()..], value)
+        self.path[Lane.verb.raw()] = verb
+        self.path[Lane.count.raw()] = key.len().as<u64>()
+        self.path[Lane.room.raw()] = value.len().as<u64>()
+        self.path[Lane.mode.raw()] = order.pick(value.len() <= order.inline(width), 0, 1)
+        order.Tone.pass.raw()
+    }
+    pub fn size(self: &Self) -> usize {
+        self.path[Lane.room.raw()].as<usize>()
+    }
+    pub fn read(self: &Self, into: &var [u8]) -> usize {
+        const length = self.size()
+        early length > into.len() => 0
+        const data = order.Desk.data.raw()
+        copy(into, &self.memo[data..data + length])
+        length
+    }
+}
+
+fn copy(into: &var [u8], from: &[u8]) {
+    early from.len() == 0
+    (&var into[..from.len()]).copy(from)
+}
+
+pub fn drop(clock: &var epoch.Epoch, key: u64) -> u64 {
+    early key == meta.none => order.Tone.pass.raw()
+    const code = clock.retire(key)
+    early code == epoch.Status.none => order.Tone.pass.raw()
+    early code == epoch.Status.bound && clock.shed(key) == epoch.Status.none => order.Tone.pass.raw()
+    order.Tone.fault.raw()
+}
+
+pub fn choose(flag: bool, left: usize, right: usize) -> usize {
+    early flag => left
+    right
+}
+
+pub fn leaf() -> u64 {
+    page.code(page.Role.leaf).as<u64>()
+}
+
+pub fn branch() -> u64 {
+    page.code(page.Role.branch).as<u64>()
+}
+
+pub fn spill() -> u64 {
+    page.code(page.Role.spill).as<u64>()
+}

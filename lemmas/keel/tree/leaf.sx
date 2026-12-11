@@ -1,0 +1,237 @@
+import keel.root.meta
+import keel.seal
+import keel.tree.order
+
+pub struct Seek {
+    pub index: u64
+    pub found: u64
+}
+
+Seek : Copy {}
+
+pub struct Spot {
+    pub index: usize
+}
+
+Spot : Copy {}
+
+struct Step {
+    from: usize
+    till: usize
+    answer: usize
+    found: u64
+}
+
+Step : Copy {}
+
+struct Mark {
+    left: usize
+    right: usize
+}
+
+Mark : Copy {}
+
+fn pay(kind: u64, size: usize) -> usize {
+    early kind == 1 => 8
+    size
+}
+
+pub fn wipe(into: &var [u8]) {
+    for index in 0..into.len() {
+        into[index] = 0
+    }
+}
+
+pub fn paste(into: &var [u8], from: &[u8], length: usize) {
+    early length == 0
+    (&var into[..length]).copy(&from[..length])
+}
+
+Spot : Self {
+    pub fn at(self: &Self, body: &[u8]) -> usize {
+        seal.read(body, order.cell(body.len(), self.index), 2).as<usize>()
+    }
+    pub fn mode(self: &Self, body: &[u8]) -> u64 {
+        seal.read(body, self.at(body) + 2, 2)
+    }
+    pub fn total(self: &Self, body: &[u8]) -> u64 {
+        seal.read(body, self.at(body) + 4, 4)
+    }
+    pub fn head(self: &Self, body: &[u8]) -> u64 {
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        seal.read(body, off + 8 + suffix, 8)
+    }
+    pub fn span(self: &Self, body: &[u8]) -> usize {
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        const kind = seal.read(body, off + 2, 2)
+        const size = seal.read(body, off + 4, 4).as<usize>()
+        early kind == 1 => 8 + suffix + 8
+        early kind != 0 => 0
+        8 + suffix + size
+    }
+    pub fn length(self: &Self, body: &[u8]) -> usize {
+        const suffix = seal.read(body, self.at(body), 2).as<usize>()
+        order.prefix(body) + suffix
+    }
+    pub fn glyph(self: &Self, body: &[u8], at: usize) -> u8 {
+        const prefix = order.prefix(body)
+        early at < prefix => body[8 + at]
+        body[self.at(body) + 8 + at - prefix]
+    }
+    pub fn quote(self: &Self, body: &[u8], into: &var [u8]) -> usize {
+        const prefix = order.prefix(body)
+        const length = self.length(body)
+        early length > into.len() => 0
+        paste(&var into, &body[8..], prefix)
+        const off = self.at(body) + 8
+        paste(&var into[prefix..], &body[off..], length - prefix)
+        length
+    }
+    pub fn pour(self: &Self, body: &[u8], into: &var [u8]) -> usize {
+        early self.mode(body) != 0 => 0
+        const size = self.total(body).as<usize>()
+        early size > into.len() => 0
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        paste(&var into, &body[off + 8 + suffix..], size)
+        size
+    }
+    pub fn link(self: &Self, body: &[u8], into: &var [u8], at: usize) -> usize {
+        seal.write(into, at, self.head(body), 8)
+        8
+    }
+    fn relate(self: &Self, body: &[u8], key: &[u8]) -> i64 {
+        const prefix = order.prefix(body)
+        const cut = order.least(key.len(), prefix)
+        const head = order.rank(&key[..cut], &body[8..8 + cut])
+        early head != 0 => head
+        early key.len() < prefix => -1
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        order.rank(&key[prefix..], &body[off + 8..off + 8 + suffix])
+    }
+    fn slot(self: &Self, body: &[u8], base: usize, end: usize) -> u64 {
+        const off = self.at(body)
+        early off != base || off + 8 > end => order.Tone.fault.raw()
+        const suffix = seal.read(body, off, 2).as<usize>()
+        const kind = seal.read(body, off + 2, 2)
+        const size = seal.read(body, off + 4, 4).as<usize>()
+        early kind > 1 || off + 8 + suffix > end => order.Tone.fault.raw()
+        const used = pay(kind, size)
+        early off + 8 + suffix + used > end => order.Tone.fault.raw()
+        const width = body.len() + 64
+        early order.prefix(body) + suffix > order.key(width) => order.Tone.fault.raw()
+        early kind == 0 && size > order.inline(width) => order.Tone.fault.raw()
+        const bad = size == 0 || size > order.value(width)
+        early kind == 1 && bad => order.Tone.fault.raw()
+        const stray = self.head(body) < meta.slots || self.head(body) == meta.none
+        early kind == 1 && stray => order.Tone.fault.raw()
+        order.Tone.pass.raw()
+    }
+    fn rising(self: &Self, body: &[u8]) -> u64 {
+        early self.index == 0 => order.Tone.pass.raw()
+        const mark = Mark { left: self.index - 1, right: self.index }
+        early mark.rank(body) >= 0 => order.Tone.fault.raw()
+        order.Tone.pass.raw()
+    }
+}
+
+Mark : Self {
+    fn sign(self: &Self, body: &[u8], index: usize) -> i64 {
+        const left = Spot { index: self.left }
+        const right = Spot { index: self.right }
+        const ahead = left.length(body)
+        const after = right.length(body)
+        early index >= ahead && index >= after => 0
+        early index >= ahead => -1
+        early index >= after => 1
+        const low = left.glyph(body, index)
+        const high = right.glyph(body, index)
+        early low < high => -1
+        early low > high => 1
+        2
+    }
+    fn rank(self: &Self, body: &[u8]) -> i64 {
+        let index: usize = 0
+        let sign: i64 = 2
+        loop {
+            early sign != 2 => break
+            sign = self.sign(body, index)
+            index += 1
+        }
+        sign
+    }
+}
+
+fn nudge(from: usize, till: usize, mid: usize, sign: i64) -> Step {
+    early sign == 0 => Step { from, till, answer: mid, found: 1 }
+    early sign < 0 => Step { from, till: mid, answer: 0, found: 0 }
+    Step { from: mid + 1, till, answer: 0, found: 0 }
+}
+
+pub fn find(body: &[u8], key: &[u8]) -> Seek {
+    let from: usize = 0
+    let till = order.count(body)
+    let found: u64 = 0
+    let answer: usize = 0
+    loop {
+        early found == 1 || from >= till => break
+        const mid = (from + till) / 2
+        const sign = Spot { index: mid }.relate(body, key)
+        const step = nudge(from, till, mid, sign)
+        from = step.from
+        till = step.till
+        found = step.found
+        answer = step.answer
+    }
+    early found == 1 => Seek { index: answer.as<u64>(), found: 1 }
+    Seek { index: from.as<u64>(), found: 0 }
+}
+
+fn shared(body: &[u8]) -> usize {
+    const tally = order.count(body)
+    early tally == 0 => 0
+    const last = tally - 1
+    const head = Spot { index: 0 }
+    const tail = Spot { index: last }
+    const limit = order.least(head.length(body), tail.length(body))
+    let index: usize = 0
+    loop {
+        early index >= limit => break
+        const left = head.glyph(body, index)
+        const right = tail.glyph(body, index)
+        early left != right => break
+        index += 1
+    }
+    index
+}
+
+pub fn check(body: &[u8]) -> u64 {
+    early body.len() < 8 || seal.read(body, 6, 2) != order.Bound.plain.raw() => order.Tone.fault.raw()
+    const tally = order.count(body)
+    const prefix = order.prefix(body)
+    const end = order.end(body)
+    const base = 8 + prefix
+    early tally * 2 > body.len() || base > body.len() => order.Tone.fault.raw()
+    early end > body.len() - tally * 2 || base > end => order.Tone.fault.raw()
+    const dirty = prefix != 0 || end != 8
+    early tally == 0 && dirty => order.Tone.fault.raw()
+    let cursor = base
+    let index: usize = 0
+    let tone = order.Tone.pass.raw()
+    loop {
+        early tone != order.Tone.pass.raw() || index >= tally => break
+        const spot = Spot { index }
+        tone = spot.slot(body, cursor, end)
+        early tone != order.Tone.pass.raw() => continue
+        tone = spot.rising(body)
+        early tone != order.Tone.pass.raw() => continue
+        cursor = cursor + spot.span(body)
+        index += 1
+    }
+    early tone != order.Tone.pass.raw() => tone
+    early cursor != end || prefix != shared(body) => order.Tone.fault.raw()
+    order.Tone.pass.raw()
+}
