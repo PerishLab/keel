@@ -1,0 +1,266 @@
+import keel.root.command.clock
+import keel.root.engine.bank
+import keel.root.{free, meta, swap}
+import keel.root.journal.writer
+import keel.space.epoch
+import keel.tree.order
+
+const blank: u8 = 0
+const zero: u64 = 0
+const slots: usize = 9
+
+pub enum Phase: u8 {
+    idle = 0
+    armed = 1
+    bridge = 2
+    ready = 3
+    fenced = 4
+}
+
+Phase : Copy {}
+
+enum Spot: usize {
+    root = 0
+    epoch = 1
+    lsn = 2
+    time = 3
+    back = 4
+    age = 5
+    mark = 6
+    clock = 7
+    step = 8
+}
+
+Spot : Copy {}
+
+pub struct Snap {
+    pub active: meta.Meta
+    pub water: clock.Water
+    pub prior: clock.Water
+}
+
+Snap : Copy {}
+
+pub struct Target {
+    pub water: clock.Water
+    pub prior: clock.Water
+    pub step: u8
+}
+
+Target : Copy {}
+
+pub struct Fold {
+    pub phase: u8
+    pub token: u64
+    pub rounds: usize
+    plan: List<u64>
+    map: List<u8>
+    peer: List<u8>
+}
+
+pub fn open(capacity: u64) -> Fold {
+    const size = meta.bytes(capacity)
+    Fold {
+        phase: Phase.idle.raw(),
+        token: 0,
+        rounds: 0,
+        plan: List.filled(slots, zero),
+        map: List.filled(size, blank),
+        peer: List.filled(size, blank),
+    }
+}
+
+fn snapshot(limit: u64, pages: &epoch.Epoch) -> Option<List<u8>> {
+    let copy = pages.clone()?
+    early copy.sync(limit) != epoch.Status.none => Option.none
+    copy.reclaim()
+    Option.some(copy.pack())
+}
+
+fn release(held: u64, pages: &var epoch.Epoch) -> meta.Status {
+    early held == 0 => meta.Status.none
+    pages.close(held)
+    meta.Status.none
+}
+
+fn sweep(limit: u64, pages: &var epoch.Epoch) -> usize {
+    switch pages.pin(limit) {
+        Option.none => pages.reclaim()
+        Option.some(guard) => {
+            const count = pages.reclaim()
+            pages.close(guard)
+            count
+        }
+    }
+}
+
+fn claim(hold: u64, pages: &var epoch.Epoch) -> u64 {
+    switch pages.pin(hold) {
+        Option.none => zero
+        Option.some(value) => value
+    }
+}
+
+Target : Self {
+    fn valid(self: Self, active: meta.Meta) -> bool {
+        early self.step == 0 => true
+        early self.prior.epoch <= active.epoch || self.prior.epoch >= self.water.epoch => false
+        early meta.side(self.prior.epoch) == meta.side(active.epoch) => false
+        self.prior.lsn >= active.lsn && self.prior.lsn < self.water.lsn
+    }
+    fn meta(self: Self, first: bool, active: meta.Meta) -> meta.Meta {
+        const pick = writer.choose(first, self.prior, self.water)
+        meta.Meta {
+            epoch: pick.epoch,
+            tree: pick.root,
+            free: bank.slot(pick.epoch, active.span),
+            lsn: pick.lsn,
+            ..active
+        }
+    }
+}
+
+Fold : Self {
+    pub fn target(self: &Self) -> Target {
+        const water = clock.Water {
+            root: self.plan[Spot.root.raw()],
+            epoch: self.plan[Spot.epoch.raw()],
+            lsn: self.plan[Spot.lsn.raw()],
+            time: self.plan[Spot.time.raw()],
+        }
+        const prior = clock.Water {
+            root: self.plan[Spot.back.raw()],
+            epoch: self.plan[Spot.age.raw()],
+            lsn: self.plan[Spot.mark.raw()],
+            time: self.plan[Spot.clock.raw()],
+        }
+        Target { water, prior, step: self.plan[Spot.step.raw()].as<u8>() }
+    }
+    fn store(self: &var Self, item: Target, ticket: u64) {
+        self.plan[Spot.root.raw()] = item.water.root
+        self.plan[Spot.epoch.raw()] = item.water.epoch
+        self.plan[Spot.lsn.raw()] = item.water.lsn
+        self.plan[Spot.time.raw()] = item.water.time
+        self.plan[Spot.back.raw()] = item.prior.root
+        self.plan[Spot.age.raw()] = item.prior.epoch
+        self.plan[Spot.mark.raw()] = item.prior.lsn
+        self.plan[Spot.clock.raw()] = item.prior.time
+        self.plan[Spot.step.raw()] = item.step.as<u64>()
+        self.token = ticket
+    }
+    pub fn begin(self: &var Self, snap: Snap, pages: &var epoch.Epoch) -> meta.Status {
+        early self.phase != Phase.idle.raw() => meta.Status.busy
+        const active = snap.active
+        const water = snap.water
+        const prior = snap.prior
+        early water.lsn <= active.lsn || water.epoch <= active.epoch => meta.Status.idle
+        const step = meta.side(water.epoch) == meta.side(active.epoch)
+        const item = Target { water, prior, step: order.pick(step, 1, 0).as<u8>() }
+        early !item.valid(active) => meta.Status.order
+        const base = switch snapshot(water.epoch, pages) {
+            Option.none => List.filled(1, blank)
+            Option.some(raw) => raw
+        }
+        early base.len() != self.map.len() || base.len() != meta.bytes(active.capacity) => meta.Status.fault
+        const peer = switch snapshot(order.pick(step, prior.epoch, water.epoch), pages) {
+            Option.none => List.filled(1, blank)
+            Option.some(raw) => raw
+        }
+        early peer.len() != self.peer.len() || peer.len() != meta.bytes(active.capacity) => meta.Status.fault
+        const hold = order.pick(step, prior.epoch, water.epoch)
+        const ticket = claim(hold, pages)
+        early ticket == 0 => meta.Status.busy
+        self.store(item, ticket)
+        (&var self.map).copy(&base)
+        (&var self.peer).copy(&peer)
+        self.phase = Phase.armed.raw()
+        meta.Status.none
+    }
+    fn fail(self: &var Self, gate: &var swap.Gate, status: meta.Status) -> meta.Status {
+        gate.abort()
+        early self.phase == Phase.idle.raw() => status
+        status
+    }
+    fn stage(self: &Self, first: bool, next: meta.Meta, store: &var writer.Store) -> meta.Status {
+        early first => free.open(next).stage(&var store.disk, &var store.ring, &self.peer)
+        free.open(next).stage(&var store.disk, &var store.ring, &self.map)
+    }
+    pub fn barrier(self: &var Self, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
+        early self.phase != Phase.armed.raw() && self.phase != Phase.ready.raw() => meta.Status.order
+        const item = self.target()
+        const first = self.phase == Phase.armed.raw() && item.step != 0
+        const next = item.meta(first, gate.active())
+        const wrote = self.stage(first, next, store)
+        early wrote != meta.Status.none => wrote
+        const staged = gate.advance(next)
+        early staged != meta.Status.none => staged
+        const flushed = gate.flush(&var store.disk, &var store.ring)
+        early flushed != meta.Status.none => self.fail(gate, flushed)
+        self.phase = order.pick(first, Phase.bridge.raw().as<u64>(), Phase.fenced.raw().as<u64>()).as<u8>()
+        meta.Status.none
+    }
+    fn retry(self: &var Self, first: bool, status: meta.Status) -> meta.Status {
+        const back = order.pick(first || self.plan[Spot.step.raw()] == 0, Phase.armed.raw().as<u64>(), Phase.ready.raw().as<u64>()).as<u8>()
+        self.phase = back
+        status
+    }
+    fn step(self: &var Self, pages: &var epoch.Epoch) -> meta.Status {
+        sweep(self.plan[Spot.epoch.raw()], pages)
+        self.phase = Phase.ready.raw()
+        meta.Status.none
+    }
+    fn finish(self: &var Self, pages: &var epoch.Epoch) -> meta.Status {
+        const held = self.token
+        const limit = self.plan[Spot.epoch.raw()]
+        self.token = 0
+        self.phase = Phase.idle.raw()
+        self.rounds += 1
+        release(held, pages)
+        sweep(limit, pages)
+        meta.Status.none
+    }
+    pub fn seal(self: &var Self, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
+        early self.phase != Phase.bridge.raw() && self.phase != Phase.fenced.raw() => meta.Status.order
+        const first = self.phase == Phase.bridge.raw()
+        const status = gate.seal(&var store.disk, &var store.pages)
+        early status != meta.Status.none => self.retry(first, status)
+        early first => self.step(&var store.pages)
+        self.finish(&var store.pages)
+    }
+    fn drop(self: &var Self, gate: &var swap.Gate) {
+        early self.phase == Phase.idle.raw() || gate.mode() == swap.idle
+        gate.abort()
+    }
+    pub fn abort(self: &var Self, gate: &var swap.Gate, pages: &var epoch.Epoch) -> meta.Status {
+        early self.phase == Phase.idle.raw() => meta.Status.idle
+        self.drop(gate)
+        const held = self.token
+        self.token = 0
+        self.phase = Phase.idle.raw()
+        release(held, pages)
+        meta.Status.none
+    }
+    fn start(self: &var Self, snap: Snap, pages: &var epoch.Epoch) -> meta.Status {
+        early self.phase != Phase.idle.raw() => meta.Status.none
+        self.begin(snap, pages)
+    }
+    fn cross(self: &var Self, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
+        early self.phase != Phase.armed.raw() || self.plan[Spot.step.raw()] == 0 => meta.Status.none
+        const one = self.barrier(gate, store)
+        early one != meta.Status.none => one
+        self.seal(gate, store)
+    }
+    fn fence(self: &var Self, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
+        early self.phase != Phase.armed.raw() && self.phase != Phase.ready.raw() => meta.Status.none
+        self.barrier(gate, store)
+    }
+    pub fn run(self: &var Self, snap: Snap, gate: &var swap.Gate, store: &var writer.Store) -> meta.Status {
+        const began = self.start(snap, &var store.pages)
+        early began != meta.Status.none => began
+        const mid = self.cross(gate, store)
+        early mid != meta.Status.none => mid
+        const two = self.fence(gate, store)
+        early two != meta.Status.none => two
+        self.seal(gate, store)
+    }
+}

@@ -28,7 +28,7 @@ registry = "perish"
 lemmas = ["keel"]
 
 [release.specs]
-issue = 223
-generation = "477f22c060b7297ce9826eb6a46a9225cb72bb93ef453f4fa23c32a2cc1627ca"
+issue = 224
+generation = "8c552e7f18a11d287b047593ebf27d441c709a41e3b0dceb59b9947b6ff357e3"
 source = "https://specs.keel.perish.uk"
 version = "v0.0.1"

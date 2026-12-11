@@ -1,0 +1,175 @@
+import keel.{place, shape}
+import keel.root.command.clock
+import keel.root.engine.rotate
+import keel.root.journal.{replay, segment, writer}
+import keel.root.meta
+import keel.tree.order
+
+const empty: u8 = 0
+
+pub struct Mounted {
+    pub status: u8
+    pub water: clock.Water
+    pub prior: clock.Water
+    pub ring: rotate.Ring
+    pub head: segment.Segment
+    pub cursor: u64
+}
+
+struct Chain {
+    status: u8
+    count: usize
+    slots: List<usize>
+}
+
+fn torn(raw: &[u8], sector: usize) -> bool {
+    early sector == 0 || raw.len() < sector => false
+    meta.blank(&raw[..sector]) || segment.tail(raw, sector)
+}
+
+fn fail(layout: rotate.Layout, status: u8, water: clock.Water) -> Mounted {
+    Mounted {
+        status,
+        water,
+        prior: water,
+        ring: rotate.fresh(layout),
+        head: segment.zero(0),
+        cursor: 0,
+    }
+}
+
+struct View {
+    ring: rotate.Ring
+}
+
+View : Self {
+    fn save(self: &var Self, slot: usize, head: segment.Segment) -> u8 {
+        (&var self.ring).mark(slot, rotate.live)
+        (&var self.ring).put(slot, head.base, head.epoch)
+        (&var self.ring).cap(slot, head.base)
+        segment.Status.none.raw()
+    }
+    fn clear(self: &var Self, slot: usize) -> u8 {
+        (&var self.ring).mark(slot, rotate.blank)
+        segment.Status.none.raw()
+    }
+    fn classify(self: &var Self, slot: usize, raw: &[u8], form: shape.Shape) -> u8 {
+        early meta.blank(raw) => self.clear(slot)
+        const anchor = slot.as<u64>() * self.ring.layout.stride
+        let head = segment.zero(anchor)
+        const code = segment.unpack(raw, anchor, form, &var head)
+        const good = code == segment.Status.none.raw() && head.pages == self.ring.layout.stride
+        early good => self.save(slot, head)
+        early !torn(raw, form.sector) => segment.Status.corrupt.raw()
+        (&var self.ring).mark(slot, rotate.stale)
+        segment.Status.none.raw()
+    }
+    fn probe(self: &var Self, log: &var place.Place) -> u8 {
+        const width = log.form.page
+        let raw = List.filled(width, empty)
+        for slot in 0..self.ring.layout.slots {
+            const anchor = slot.as<u64>() * self.ring.layout.stride
+            const fault = log.read(anchor.as<usize>() * width, &var raw)
+            early fault != shape.Fault.none => segment.lift(fault)
+            const status = self.classify(slot, &raw, log.form)
+            early status != segment.Status.none.raw() => status
+        }
+        segment.Status.none.raw()
+    }
+    fn unique(self: &Self) -> bool {
+        const limit = self.ring.layout.slots
+        for left in 0..limit {
+            early self.ring.mode(left) != rotate.live => continue
+            for right in (left + 1)..limit {
+                early self.ring.mode(right) != rotate.live => continue
+                early self.ring.field(left, rotate.Lane.epoch.raw()) == self.ring.field(right, rotate.Lane.epoch.raw()) => false
+            }
+        }
+        true
+    }
+    fn locate(self: &Self, need: u64) -> usize {
+        const limit = self.ring.layout.slots
+        for slot in 0..limit {
+            early self.ring.mode(slot) == rotate.live && self.ring.field(slot, rotate.Lane.epoch.raw()) == need => slot
+        }
+        limit
+    }
+    fn rank(self: &Self, check: u64) -> Chain {
+        const limit = self.ring.layout.slots
+        let slots = List.filled(limit, 0)
+        early !self.unique() => Chain { status: segment.Status.corrupt.raw(), count: 0, slots }
+        let start = limit
+        let best: u64 = 0
+        let seen = false
+        for slot in 0..limit {
+            seen = seen || self.ring.mode(slot) != rotate.blank
+            const base = self.ring.field(slot, rotate.Lane.base.raw())
+            const epoch = self.ring.field(slot, rotate.Lane.epoch.raw())
+            early self.ring.mode(slot) != rotate.live || base > check => continue
+            const take = start == limit || epoch > best
+            start = order.pick(take, slot.as<u64>(), start.as<u64>()).as<usize>()
+            best = order.pick(take, epoch, best)
+        }
+        const miss = order.pick(seen, segment.Status.hole.raw().as<u64>(), segment.Status.empty.raw().as<u64>()).as<u8>()
+        early start == limit => Chain { status: miss, count: 0, slots }
+        slots[0] = start
+        let count: usize = 1
+        let need = best + 1
+        loop {
+            const found = self.locate(need)
+            early found == limit => break
+            slots[count] = found
+            count += 1
+            need += 1
+        }
+        for slot in 0..limit {
+            early self.ring.mode(slot) == rotate.live && self.ring.field(slot, rotate.Lane.epoch.raw()) >= need => Chain { status: segment.Status.hole.raw(), count: 0, slots }
+        }
+        Chain { status: segment.Status.none.raw(), count, slots }
+    }
+    fn trim(self: &var Self, floor: u64) {
+        for slot in 0..self.ring.layout.slots {
+            const mode = self.ring.mode(slot)
+            const old = mode == rotate.live && self.ring.field(slot, rotate.Lane.epoch.raw()) < floor
+            const next = order.pick(old, rotate.stale.as<u64>(), mode.as<u64>()).as<u8>()
+            (&var self.ring).mark(slot, next)
+        }
+    }
+}
+
+pub fn recover(layout: rotate.Layout, check: meta.Meta, log: &var place.Place, store: &var writer.Store) -> Mounted {
+    const origin = clock.from(check.tree, check.epoch, check.lsn, 0)
+    early !layout.valid(log.form) || (&check).valid(store.disk.form) != meta.Status.none => fail(layout, segment.Status.shape.raw(), origin)
+    let view = View { ring: rotate.fresh(layout) }
+    const probed = view.probe(log)
+    early probed != segment.Status.none.raw() => fail(layout, probed, origin)
+    const chain = view.rank(check.lsn)
+    early chain.status != segment.Status.none.raw() => fail(layout, chain.status, origin)
+    view.trim(view.ring.field(chain.slots[0], rotate.Lane.epoch.raw()))
+    const first = chain.slots[0]
+    const start = replay.recover(first.as<u64>() * layout.stride, check, log, store)
+    early start.status != segment.Status.none.raw() => fail(layout, start.status, start.water)
+    (&var view.ring).cap(first, start.water.lsn)
+    let water = start.water
+    let prior = start.prior
+    let head = start.head
+    let cursor = start.cursor
+    let trimmed = start.tally.trimmed
+    let last = first
+    for step in 1..chain.count {
+        early trimmed => fail(layout, segment.Status.corrupt.raw(), water)
+        const slot = chain.slots[step]
+        const link = replay.Link { anchor: slot.as<u64>() * layout.stride, water }
+        const got = link.follow(log, store)
+        early got.status != segment.Status.none.raw() => fail(layout, got.status, got.water)
+        (&var view.ring).cap(slot, got.water.lsn)
+        prior = writer.choose(got.tally.applied > 0, got.prior, prior)
+        water = got.water
+        head = got.head
+        cursor = got.cursor
+        trimmed = got.tally.trimmed
+        last = slot
+    }
+    (&var view.ring).finish(last, head.epoch)
+    Mounted { status: segment.Status.none.raw(), water, prior, ring: view.ring, head, cursor }
+}

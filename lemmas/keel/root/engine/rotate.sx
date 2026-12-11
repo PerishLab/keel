@@ -1,0 +1,229 @@
+import keel.{place, shape}
+import keel.root.command.clock
+import keel.root.{free, meta}
+import keel.root.journal.segment
+import keel.tree.order
+
+pub const blank: u8 = 0
+pub const live: u8 = 1
+pub const stale: u8 = 2
+const empty: u8 = 0
+const zero: u64 = 0
+const columns: usize = 3
+
+pub enum Lane: usize {
+    base = 0
+    epoch = 1
+    high = 2
+}
+
+Lane : Copy {}
+
+pub struct Layout {
+    pub slots: usize
+    pub stride: u64
+}
+
+Layout : Copy {}
+
+pub struct Turn {
+    pub status: u8
+    pub head: segment.Segment
+}
+
+Turn : Copy {}
+
+pub struct Sweep {
+    pub status: u8
+    pub reclaimed: usize
+    pub rolled: bool
+    pub head: segment.Segment
+}
+
+Sweep : Copy {}
+
+pub struct Ring {
+    pub layout: Layout
+    pub tail: usize
+    pub epoch: u64
+    pub reused: usize
+    state: List<u8>
+    meta: List<u64>
+}
+
+pub fn fresh(layout: Layout) -> Ring {
+    const count = order.pick(layout.slots == 0, 1, layout.slots.as<u64>()).as<usize>()
+    let state = List.filled(count, blank)
+    let table = List.filled(count * columns, zero)
+    state[0] = live
+    table[1] = 1
+    Ring { layout, tail: 0, epoch: 1, reused: 0, state, meta: table }
+}
+
+fn clear(span: segment.Span, log: &var place.Place, code: u8) -> u8 {
+    span.clear(log)
+    code
+}
+
+pub fn wipe(anchor: u64, stride: u64, log: &var place.Place) -> u8 {
+    const width = log.form.page
+    const span = segment.Span { anchor, pages: stride }
+    const pad = List.filled(width, empty)
+    for step in 0..stride {
+        const offset = (anchor + step).as<usize>() * width
+        const fault = log.write(offset, &pad)
+        early fault != shape.Fault.none => clear(span, log, segment.lift(fault))
+    }
+    const done = log.sync()
+    early done != shape.Fault.none => clear(span, log, segment.lift(done))
+    for step in 0..stride {
+        const key = anchor + step
+        const start = key.as<usize>() * width
+        const bad = !free.clean(key, log) || !meta.blank(&log.base[start..start + width])
+        early bad => clear(span, log, segment.Status.corrupt.raw())
+    }
+    segment.Status.none.raw()
+}
+
+Layout : Self {
+    pub fn valid(self: Self, form: shape.Shape) -> bool {
+        early !shape.valid(form) || self.slots < 2 || self.stride < segment.minimum => false
+        const total = (form.span / form.page).as<u64>()
+        self.stride <= total / self.slots.as<u64>()
+    }
+    pub fn format(self: Self, log: &var place.Place) -> u8 {
+        early !self.valid(log.form) => segment.Status.shape.raw()
+        const width = log.form.page
+        const total = self.slots.as<u64>() * self.stride
+        let raw = List.filled(width, empty)
+        for page in 0..total {
+            const start = page.as<usize>() * width
+            const fault = log.read(start, &var raw)
+            early fault != shape.Fault.none => segment.lift(fault)
+            early !meta.blank(&raw) => segment.Status.present.raw()
+            early !meta.blank(&log.base[start..start + width]) => segment.Status.present.raw()
+        }
+        switch segment.Span { anchor: 0, pages: self.stride }.open(log.form, 0, 1) {
+            Option.none => segment.Status.bound.raw()
+            Option.some(head) => (&head).format(log)
+        }
+    }
+}
+
+Ring : Self {
+    pub fn put(self: &var Self, slot: usize, base: u64, epoch: u64) {
+        const at = slot * columns
+        self.meta[at] = base
+        self.meta[at + 1] = epoch
+    }
+    pub fn cap(self: &var Self, slot: usize, high: u64) {
+        self.meta[slot * columns + 2] = high
+    }
+    pub fn mark(self: &var Self, slot: usize, code: u8) {
+        self.state[slot] = code
+    }
+    pub fn field(self: &Self, slot: usize, lane: usize) -> u64 {
+        self.meta[slot * columns + lane]
+    }
+    pub fn mode(self: &Self, slot: usize) -> u8 {
+        self.state[slot]
+    }
+    pub fn note(self: &var Self, high: u64) {
+        self.cap(self.tail, high)
+    }
+    pub fn finish(self: &var Self, tail: usize, epoch: u64) {
+        self.tail = tail
+        self.epoch = epoch
+    }
+    pub fn head(self: &Self, form: shape.Shape) -> Option<segment.Segment> {
+        const anchor = self.tail.as<u64>() * self.layout.stride
+        const base = self.field(self.tail, Lane.base.raw())
+        const epoch = self.field(self.tail, Lane.epoch.raw())
+        segment.Span { anchor, pages: self.layout.stride }.open(form, base, epoch)
+    }
+    pub fn active(self: &Self) -> usize {
+        let count: usize = 0
+        for slot in 0..self.layout.slots {
+            count += order.pick(self.state[slot] == live, 1, 0).as<usize>()
+        }
+        count
+    }
+    pub fn used(self: &Self, cursor: u64) -> u64 {
+        let total: u64 = 0
+        for slot in 0..self.layout.slots {
+            early self.state[slot] != live => continue
+            const anchor = slot.as<u64>() * self.layout.stride
+            const tail = order.pick(cursor > anchor, cursor - anchor, 1)
+            total += order.pick(slot == self.tail, tail, self.layout.stride)
+        }
+        total
+    }
+    fn reset(self: &var Self, slot: usize) {
+        self.state[slot] = blank
+        self.put(slot, 0, 0)
+        self.cap(slot, 0)
+    }
+    fn fault(self: &var Self, slot: usize, code: u8) -> u8 {
+        self.state[slot] = stale
+        code
+    }
+    fn scrub(self: &var Self, slot: usize, log: &var place.Place) -> u8 {
+        early self.state[slot] == blank => segment.Status.none.raw()
+        const anchor = slot.as<u64>() * self.layout.stride
+        const wiped = wipe(anchor, self.layout.stride, log)
+        early wiped != segment.Status.none.raw() => self.fault(slot, wiped)
+        self.reset(slot)
+        self.reused += 1
+        segment.Status.none.raw()
+    }
+    fn abort(self: &var Self, slot: usize, code: u8, item: segment.Segment) -> Turn {
+        self.state[slot] = stale
+        Turn { status: code, head: item }
+    }
+    fn open(self: &var Self, slot: usize, item: segment.Segment, log: &var place.Place) -> Turn {
+        const code = (&item).format(log)
+        early code != segment.Status.none.raw() => self.abort(slot, code, item)
+        self.tail = slot
+        self.epoch = item.epoch
+        self.state[slot] = live
+        self.put(slot, item.base, item.epoch)
+        self.cap(slot, item.base)
+        Turn { status: segment.Status.none.raw(), head: item }
+    }
+    pub fn turn(self: &var Self, water: clock.Water, check: u64, log: &var place.Place) -> Turn {
+        early !self.layout.valid(log.form) => Turn { status: segment.Status.shape.raw(), head: segment.zero(0) }
+        const next = (self.tail + 1) % self.layout.slots
+        early self.state[next] == live && self.field(next, Lane.high.raw()) > check => Turn { status: segment.Status.full.raw(), head: segment.zero(0) }
+        const anchor = next.as<u64>() * self.layout.stride
+        const cleaned = self.scrub(next, log)
+        early cleaned != segment.Status.none.raw() => Turn { status: cleaned, head: segment.zero(anchor) }
+        switch segment.Span { anchor, pages: self.layout.stride }.open(log.form, water.lsn, self.epoch + 1) {
+            Option.none => Turn { status: segment.Status.bound.raw(), head: segment.zero(anchor) }
+            Option.some(item) => self.open(next, item, log)
+        }
+    }
+    fn shift(self: &var Self, water: clock.Water, check: u64, log: &var place.Place) -> Turn {
+        const current = switch self.head(log.form) {
+            Option.none => segment.zero(0)
+            Option.some(item) => item
+        }
+        const full = self.field(self.tail, Lane.high.raw()) > self.field(self.tail, Lane.base.raw()) && self.field(self.tail, Lane.high.raw()) <= check
+        early !full => Turn { status: segment.Status.none.raw(), head: current }
+        self.turn(water, check, log)
+    }
+    pub fn reclaim(self: &var Self, water: clock.Water, check: u64, log: &var place.Place) -> Sweep {
+        const before = self.tail
+        const moved = self.shift(water, check, log)
+        early moved.status != segment.Status.none.raw() => Sweep { status: moved.status, reclaimed: 0, rolled: false, head: moved.head }
+        const rolled = self.tail != before
+        let reclaimed: usize = 0
+        for slot in 0..self.layout.slots {
+            early slot == self.tail || self.state[slot] == blank => continue
+            early self.state[slot] == live && self.field(slot, Lane.high.raw()) > check => continue
+            const cleaned = self.scrub(slot, log)
+            early cleaned != segment.Status.none.raw() => Sweep { status: cleaned, reclaimed, rolled, head: moved.head }
+            reclaimed += 1
+        }
+        Sweep { status: segment.Status.none.raw(), reclaimed, rolled, head: moved.head }
+    }
+}

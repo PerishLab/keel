@@ -1,0 +1,292 @@
+import keel.{place, pool}
+import keel.root.command.{clock, entry, packet, stamp}
+import keel.root.engine.{bank, fold, order, rotate, scan}
+import keel.root.{free, meta, mount, swap}
+import keel.root.journal.{batch, segment, writer}
+import keel.root.view.snapshot
+import keel.space.epoch
+
+pub struct Plan {
+    pub cache: usize
+    pub room: usize
+    pub slots: usize
+    pub stride: u64
+    pub auto: u64
+    pub quota: u64
+}
+
+Plan : Copy {}
+
+pub struct Summary {
+    pub lsn: u64
+    pub check: u64
+    pub epoch: u64
+    pub checks: usize
+    pub reused: usize
+    pub used: u64
+}
+
+Summary : Copy {}
+
+pub struct Boot {
+    pub status: u8
+    pub meta: meta.Meta
+    pub water: clock.Water
+    pub damaged: bool
+}
+
+Boot : Copy {}
+
+pub struct Engine {
+    pub store: writer.Store
+    pub log: place.Place
+    pub gate: swap.Gate
+    pub track: order.Sequencer
+    pub fold: fold.Fold
+    pub plan: Plan
+}
+
+pub fn empty() -> Boot {
+    Boot {
+        status: segment.Status.empty.raw(),
+        meta: meta.zero(),
+        water: clock.origin(),
+        damaged: false,
+    }
+}
+
+pub fn lift(code: usize) -> u8 {
+    early code == meta.Status.none.raw() => segment.Status.none.raw()
+    early code == meta.Status.present.raw() => segment.Status.present.raw()
+    early code == meta.Status.busy.raw() => segment.Status.busy.raw()
+    early code == meta.Status.idle.raw() => segment.Status.empty.raw()
+    early code == meta.Status.stale.raw() => segment.Status.stale.raw()
+    early code == meta.Status.order.raw() => segment.Status.order.raw()
+    early code == meta.Status.empty.raw() => segment.Status.empty.raw()
+    early code == meta.Status.corrupt.raw() => segment.Status.corrupt.raw()
+    early code == meta.Status.bound.raw() => segment.Status.bound.raw()
+    early code == meta.Status.stray.raw() => segment.Status.stray.raw()
+    early code == meta.Status.version.raw() => segment.Status.version.raw()
+    early code == meta.Status.magic.raw() => segment.Status.magic.raw()
+    early code == meta.Status.shape.raw() => segment.Status.shape.raw()
+    early code == meta.Status.reject.raw() => segment.Status.reject.raw()
+    segment.Status.fault.raw()
+}
+
+fn note(status: u8, report: &var Boot) -> Option<Engine> {
+    *report = Boot { status, ..empty() }
+    Option.none
+}
+
+fn lookup(key: &[u8], snap: &snapshot.Snapshot, store: &var writer.Store) -> snapshot.Value {
+    snap.get(key, &var store.ring, &var store.disk)
+}
+
+fn detach(limit: u64, snap: &var snapshot.Snapshot, store: &var writer.Store) -> epoch.Status {
+    const code = snap.close(&var store.pages)
+    early code != epoch.Status.none => code
+    switch (&var store.pages).pin(limit) {
+        Option.none => {
+            (&var store.pages).reclaim()
+            epoch.Status.none
+        }
+        Option.some(guard) => {
+            (&var store.pages).reclaim()
+            (&var store.pages).close(guard)
+            epoch.Status.none
+        }
+    }
+}
+
+fn pick(keep: bool, value: place.Ftl) -> place.Ftl {
+    early keep => value
+    place.Ftl { wait: 0, kind: 0, at: 0, extra: 0 }
+}
+
+fn dispatch(group: &batch.Batch, track: &var order.Sequencer, log: &var place.Place, store: &var writer.Store) -> batch.Report {
+    track.submit(log, group, store)
+}
+
+fn mirror(keep: bool, source: &place.Place) -> Option<place.Place> {
+    const empty: u8 = 0
+    const span = source.form.span
+    early source.base.len() != span || source.form.sector == 0 => Option.none
+    let base = List.filled(span, empty)
+    (&var base).copy(&source.base)
+    Option.some(place.Place {
+        form: source.form,
+        base,
+        draft: List.filled(span, empty),
+        mark: List.filled(span / source.form.sector, empty),
+        ftl: pick(keep, source.ftl),
+    })
+}
+
+Plan : Self {
+    pub fn layout(self: Self) -> rotate.Layout {
+        rotate.Layout { slots: self.slots, stride: self.stride }
+    }
+    pub fn format(self: Self, disk: &var place.Place, log: &var place.Place) -> u8 {
+        early self.cache == 0 || self.room == 0 => segment.Status.bound.raw()
+        early !self.layout().valid(log.form) => segment.Status.shape.raw()
+        const first = bank.format(bank.pair, disk)
+        early first != meta.Status.none => lift(first.raw())
+        self.layout().format(log)
+    }
+    fn assemble(self: Self, item: meta.Meta, disk: place.Place) -> Option<writer.Store> {
+        let data = disk
+        const ring = pool.open(&data, self.cache)?
+        const table = free.open(item).load(&var data)?
+        const pages = epoch.open(table, item.epoch, self.room)?
+        Option.some(writer.Store { disk: data, ring, pages })
+    }
+    fn finish(self: Self, report: &var Boot, store: writer.Store, log: place.Place) -> Option<Engine> {
+        let live = store
+        let journal = log
+        const item = report.meta
+        const hurt = report.damaged
+        const gate = swap.open(item, live.disk.form)?
+        const replayed = scan.recover(self.layout(), item, &var journal, &var live)
+        early replayed.status != segment.Status.none.raw() => note(replayed.status, report)
+        const water = replayed.water
+        let deck = writer.open(replayed.head, water, replayed.cursor)?
+        deck.back(replayed.prior)
+        const track = order.open(deck, replayed.ring, item.lsn)
+        const state = fold.open(item.capacity)
+        *report = Boot {
+            status: segment.Status.none.raw(),
+            meta: item,
+            water,
+            damaged: hurt,
+        }
+        Option.some(Engine {
+            store: live,
+            log: journal,
+            gate,
+            track,
+            fold: state,
+            plan: self,
+        })
+    }
+    pub fn open(self: Self, report: &var Boot, disk: place.Place, log: place.Place) -> Option<Engine> {
+        *report = empty()
+        early self.cache == 0 || self.room == 0 => note(segment.Status.bound.raw(), report)
+        let data = disk
+        early !self.layout().valid(log.form) => note(segment.Status.shape.raw(), report)
+        const mounted = mount.recover(&var data)
+        early mounted.status != meta.Status.none => note(lift(mounted.status.raw()), report)
+        *report = Boot {
+            status: segment.Status.corrupt.raw(),
+            meta: mounted.receipt.meta,
+            water: clock.origin(),
+            damaged: mounted.receipt.damaged,
+        }
+        switch self.assemble(mounted.receipt.meta, data) {
+            Option.none => note(segment.Status.corrupt.raw(), report)
+            Option.some(store) => self.finish(report, store, log)
+        }
+    }
+}
+
+Engine : Self {
+    pub fn water(self: &Self) -> clock.Water {
+        self.track.water()
+    }
+    pub fn check(self: &Self) -> meta.Meta {
+        self.gate.active()
+    }
+    pub fn summary(self: &Self) -> Summary {
+        const active = self.gate.active()
+        const water = self.track.water()
+        Summary {
+            lsn: water.lsn,
+            check: active.lsn,
+            epoch: water.epoch,
+            checks: self.fold.rounds,
+            reused: self.track.ring.reused,
+            used: self.track.used(),
+        }
+    }
+    pub fn snapshot(self: &var Self) -> Option<snapshot.Snapshot> {
+        self.track.snapshot(&var self.store.pages)
+    }
+    pub fn read(self: &var Self, snap: &snapshot.Snapshot, key: &[u8]) -> snapshot.Value {
+        lookup(key, snap, &var self.store)
+    }
+    pub fn release(self: &var Self, snap: &var snapshot.Snapshot) -> epoch.Status {
+        const limit = self.track.water().epoch
+        detach(limit, snap, &var self.store)
+    }
+    fn snap(self: &Self) -> fold.Snap {
+        fold.Snap { active: self.gate.active(), water: self.track.water(), prior: self.track.prior() }
+    }
+    pub fn begin(self: &var Self) -> u8 {
+        const plan = self.snap()
+        lift((&var self.fold).begin(plan, &var self.store.pages).raw())
+    }
+    pub fn fence(self: &var Self) -> u8 {
+        lift((&var self.fold).barrier(&var self.gate, &var self.store).raw())
+    }
+    pub fn seal(self: &var Self) -> u8 {
+        lift((&var self.fold).seal(&var self.gate, &var self.store).raw())
+    }
+    pub fn rotate(self: &var Self) -> rotate.Sweep {
+        const check = self.gate.active().lsn
+        (&var self.track).rotate(check, &var self.log)
+    }
+    pub fn cancel(self: &var Self) -> u8 {
+        lift((&var self.fold).abort(&var self.gate, &var self.store.pages).raw())
+    }
+    fn fail(self: &var Self, status: meta.Status) -> u8 {
+        (&var self.fold).abort(&var self.gate, &var self.store.pages)
+        lift(status.raw())
+    }
+    pub fn compact(self: &var Self) -> u8 {
+        const plan = self.snap()
+        const folded = (&var self.fold).run(plan, &var self.gate, &var self.store)
+        early folded != meta.Status.none => self.fail(folded)
+        self.rotate().status
+    }
+    fn due(self: &Self) -> bool {
+        early self.fold.phase != fold.Phase.idle.raw() => false
+        const active = self.gate.active()
+        const water = self.track.water()
+        early water.lsn <= active.lsn => false
+        const gap = self.plan.auto > 0 && water.lsn - active.lsn >= self.plan.auto
+        const load = self.plan.quota > 0 && self.track.used() >= self.plan.quota
+        gap || load
+    }
+    fn retry(self: &var Self, first: batch.Report, group: &batch.Batch) -> batch.Report {
+        const full = first.summary.status == segment.Status.full.raw() && first.summary.applied == 0
+        const can = full && self.fold.phase == fold.Phase.idle.raw() && self.track.lsn() > self.gate.active().lsn
+        early !can => first
+        const done = self.compact()
+        early done != segment.Status.none.raw() => first
+        dispatch(group, &var self.track, &var self.log, &var self.store)
+    }
+    pub fn submit(self: &var Self, group: &batch.Batch) -> batch.Report {
+        const first = dispatch(group, &var self.track, &var self.log, &var self.store)
+        const report = self.retry(first, group)
+        early !report.pass() || report.summary.applied == 0 => report
+        early !self.due() => report
+        self.compact()
+        report
+    }
+    pub fn push(self: &var Self, item: &packet.Frame) -> batch.Report {
+        switch batch.open().frame(item) {
+            Option.none => batch.reject(segment.Status.fault.raw(), self.track.water(), 1)
+            Option.some(group) => self.submit(&group)
+        }
+    }
+    pub fn reboot(self: &Self, report: &var Boot) -> Option<Engine> {
+        const disk = mirror(true, &self.store.disk)?
+        const journal = mirror(true, &self.log)?
+        self.plan.open(report, disk, journal)
+    }
+    pub fn write(self: &var Self, mark: stamp.Stamp, list: &entry.Batch) -> batch.Report {
+        switch batch.open().push(mark, list) {
+            Option.none => batch.reject(segment.Status.fault.raw(), self.track.water(), 1)
+            Option.some(group) => self.submit(&group)
+        }
+    }
+}

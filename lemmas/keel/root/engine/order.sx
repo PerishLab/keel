@@ -1,0 +1,124 @@
+import keel.{place, shape}
+import keel.root.command.{clock, packet}
+import keel.root.engine.rotate
+import keel.root.journal.{batch, segment, writer}
+import keel.root.view.snapshot
+import keel.space.epoch
+import keel.tree.order
+
+pub const solo: u8 = 1
+
+pub struct Ticket {
+    pub status: u8
+    pub head: u64
+    pub tail: u64
+    pub applied: usize
+    pub failed: usize
+}
+
+Ticket : Copy {}
+
+pub struct Sequencer {
+    pub replicas: u8
+    pub floor: u64
+    pub deck: writer.Writer
+    pub ring: rotate.Ring
+    pub ordered: usize
+    pub rounds: usize
+}
+
+pub fn open(deck: writer.Writer, ring: rotate.Ring, floor: u64) -> Sequencer {
+    Sequencer {
+        replicas: solo,
+        floor,
+        deck,
+        ring,
+        ordered: 0,
+        rounds: 0,
+    }
+}
+
+pub fn ticket(report: &batch.Report) -> Ticket {
+    Ticket {
+        status: report.summary.status,
+        head: report.summary.head,
+        tail: report.summary.tail,
+        applied: report.summary.applied,
+        failed: report.summary.failed,
+    }
+}
+
+fn deliver(group: &batch.Batch, deck: &var writer.Writer, log: &var place.Place, store: &var writer.Store) -> batch.Report {
+    deck.commit(log, group, store)
+}
+
+Sequencer : Self {
+    pub fn water(self: &Self) -> clock.Water {
+        self.deck.water
+    }
+    pub fn prior(self: &Self) -> clock.Water {
+        self.deck.prior
+    }
+    pub fn lsn(self: &Self) -> u64 {
+        self.deck.water.lsn
+    }
+    pub fn used(self: &Self) -> u64 {
+        self.ring.used(self.deck.cursor)
+    }
+    pub fn anchor(self: &var Self, check: u64) {
+        self.floor = order.pick(check > self.floor, check, self.floor)
+    }
+    pub fn snapshot(self: &Self, pages: &var epoch.Epoch) -> Option<snapshot.Snapshot> {
+        const water = self.deck.water
+        snapshot.hold(water.root, water.epoch, self.deck.head.width, pages)
+    }
+    fn adopt(self: &var Self, head: segment.Segment) -> u8 {
+        early !shape.page(head.width) || head.epoch == 0 || head.base != self.deck.water.lsn => segment.Status.bound.raw()
+        self.deck.head.anchor = head.anchor
+        self.deck.head.pages = head.pages
+        self.deck.head.base = head.base
+        self.deck.head.epoch = head.epoch
+        self.deck.head.sector = head.sector
+        self.deck.head.width = head.width
+        self.deck.cursor = head.first()
+        segment.Status.none.raw()
+    }
+    fn prepare(self: &var Self, need: u64, log: &var place.Place) -> u8 {
+        early need == 0 => segment.Status.none.raw()
+        const limit = self.ring.layout.stride - 1
+        early need > limit => segment.Status.full.raw()
+        const room = self.deck.head.stop() - self.deck.cursor
+        early room >= need => segment.Status.none.raw()
+        early self.deck.cursor <= self.deck.head.first() => segment.Status.full.raw()
+        const turned = (&var self.ring).turn(self.deck.water, self.floor, log)
+        early turned.status != segment.Status.none.raw() => turned.status
+        self.adopt(turned.head)
+    }
+    pub fn submit(self: &var Self, log: &var place.Place, group: &batch.Batch, store: &var writer.Store) -> batch.Report {
+        const count = group.size()
+        early self.replicas != solo => batch.reject(segment.Status.bound.raw(), self.deck.water, count)
+        const need = writer.measure(log.form.page, group)
+        const ready = self.prepare(need, log)
+        early ready != segment.Status.none.raw() => batch.reject(ready, self.deck.water, count)
+        const report = deliver(group, &var self.deck, log, store)
+        early !report.pass() || report.summary.applied == 0 => report
+        const high = self.deck.water.lsn
+        (&var self.ring).note(high)
+        self.ordered += report.summary.applied
+        self.rounds += report.summary.sync
+        report
+    }
+    pub fn push(self: &var Self, log: &var place.Place, item: &packet.Frame, store: &var writer.Store) -> batch.Report {
+        switch batch.open().frame(item) {
+            Option.none => batch.reject(segment.Status.fault.raw(), self.deck.water, 1)
+            Option.some(group) => self.submit(log, &group, store)
+        }
+    }
+    pub fn rotate(self: &var Self, check: u64, log: &var place.Place) -> rotate.Sweep {
+        self.anchor(check)
+        const sweep = (&var self.ring).reclaim(self.deck.water, self.floor, log)
+        early sweep.status != segment.Status.none.raw() || !sweep.rolled => sweep
+        const status = self.adopt(sweep.head)
+        rotate.Sweep { status, ..sweep }
+    }
+}
