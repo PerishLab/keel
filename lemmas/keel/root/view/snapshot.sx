@@ -1,0 +1,89 @@
+import keel.{page, place, pool}
+import keel.root.{meta, swap}
+import keel.root.view.stack
+import keel.space.epoch
+import keel.tree.order
+
+pub const closed: u8 = 0
+pub const live: u8 = 1
+const blank: u8 = 0
+
+pub struct Value {
+    pub tone: u64
+    pub size: usize
+    data: List<u8>
+}
+
+pub struct Snapshot {
+    pub root: u64
+    pub epoch: u64
+    pub token: u64
+    pub width: usize
+    state: u8
+}
+
+fn empty(tone: u64) -> Value {
+    Value { tone, size: 0, data: List.filled(1, blank) }
+}
+
+pub fn hold(root: u64, age: u64, width: usize, clock: &var epoch.Epoch) -> Option<Snapshot> {
+    early page.limit(width) == 0 => Option.none
+    early root != meta.none && root < meta.slots => Option.none
+    const token = clock.pin(age)?
+    Option.some(Snapshot {
+        root,
+        epoch: age,
+        token,
+        width,
+        state: live,
+    })
+}
+
+pub fn pin(width: usize, item: meta.Meta, clock: &var epoch.Epoch) -> Option<Snapshot> {
+    hold(item.tree, item.epoch, width, clock)
+}
+
+pub fn open(gate: &swap.Gate, clock: &var epoch.Epoch) -> Option<Snapshot> {
+    pin(gate.form.page, gate.active(), clock)
+}
+
+Value : Self {
+    pub fn slice(self: &Self) -> &[u8] {
+        &self.data[..self.size]
+    }
+}
+
+Snapshot : Self {
+    pub fn active(self: &Self) -> bool {
+        self.state == live
+    }
+    pub fn empty(self: &Self) -> bool {
+        self.root == meta.none
+    }
+    pub fn close(self: &var Self, clock: &var epoch.Epoch) -> epoch.Status {
+        early self.state == closed => epoch.Status.none
+        const status = clock.close(self.token)
+        early status != epoch.Status.none => status
+        self.state = closed
+        self.token = 0
+        epoch.Status.none
+    }
+    pub fn get(self: &Self, key: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> Value {
+        early self.state != live => empty(order.Tone.deny.raw())
+        early key.len() > order.key(self.width) => empty(order.Tone.deny.raw())
+        early self.root == meta.none => empty(order.Tone.miss.raw())
+        switch stack.open(self.root, self.width) {
+            Option.none => empty(order.Tone.fault.raw())
+            Option.some(item) => {
+                let walk = item
+                const tone = stack.find(&var walk, key, ring, disk)
+                early tone != order.Tone.pass.raw() => empty(tone)
+                early walk.path[stack.Lane.found.raw()] == 0 => empty(order.Tone.miss.raw())
+                const got = walk.value(ring, disk)
+                early got != order.Tone.pass.raw() => empty(got)
+                const size = walk.path[stack.Lane.size.raw()].as<usize>()
+                Value { tone: order.Tone.pass.raw(), size, data: walk.data }
+            }
+        }
+    }
+}

@@ -1,0 +1,43 @@
+import keel.root.view.{bound, range}
+
+const blank: u8 = 0
+const full: u8 = 0xff
+
+fn cut(bytes: &[u8]) -> Option<usize> {
+    let index = bytes.len()
+    let found: Option<usize> = Option.none
+    loop {
+        early index == 0 => break
+        index -= 1
+        early bytes[index] == full => continue
+        found = Option.some(index)
+        break
+    }
+    found
+}
+
+fn upper(bytes: &[u8], spot: usize) -> bound.Bound {
+    let next = List.filled(spot + 1, blank)
+    for index in 0..spot {
+        next[index] = bytes[index]
+    }
+    next[spot] = bytes[spot] + 1
+    bound.excluded(&next)
+}
+
+pub fn from(bytes: &[u8]) -> range.Range {
+    early bytes.len() == 0 => range.full()
+    const lower = bound.included(bytes)
+    switch cut(bytes) {
+        Option.none => range.span(lower, bound.open())
+        Option.some(spot) => range.span(lower, upper(bytes, spot))
+    }
+}
+
+pub fn match(head: &[u8], key: &[u8]) -> bool {
+    early key.len() < head.len() => false
+    for index in 0..head.len() {
+        early key[index] != head[index] => false
+    }
+    true
+}

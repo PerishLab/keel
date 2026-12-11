@@ -1,0 +1,45 @@
+import keel.root.view.bound
+import keel.tree.order
+
+pub struct Range {
+    pub lower: bound.Bound
+    pub upper: bound.Bound
+}
+
+pub fn full() -> Range {
+    Range {
+        lower: bound.open(),
+        upper: bound.open(),
+    }
+}
+
+pub fn span(lower: bound.Bound, upper: bound.Bound) -> Range {
+    Range { lower, upper }
+}
+
+Range : Self {
+    pub fn valid(self: &Self) -> bool {
+        self.lower.valid() && self.upper.valid()
+    }
+    pub fn clone(self: &Self) -> Range {
+        Range {
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+        }
+    }
+    pub fn empty(self: &Self) -> bool {
+        early !self.valid() => true
+        const strict = bound.Kind.excluded.raw()
+        const open = bound.Kind.open.raw()
+        early self.upper.kind == strict && self.upper.size == 0 => true
+        early self.lower.kind == open || self.upper.kind == open => false
+        const sign = order.rank(self.lower.slice(), self.upper.slice())
+        early sign > 0 => true
+        early sign < 0 => false
+        self.lower.kind == strict || self.upper.kind == strict
+    }
+    pub fn holds(self: &Self, key: &[u8]) -> bool {
+        early self.empty() => false
+        self.lower.below(key) && self.upper.above(key)
+    }
+}

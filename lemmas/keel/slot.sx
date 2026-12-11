@@ -202,6 +202,14 @@ Deck : Self {
         }
         total
     }
+    pub fn pinned(self: &Self) -> usize {
+        let total: usize = 0
+        for index in 0..self.limit() {
+            early self.table.state[index] == empty => continue
+            total += self.table.pin[index]
+        }
+        total
+    }
     pub fn hold(self: &var Self, index: usize) {
         self.table.pin[index] = self.table.pin[index] + 1
         self.table.warm[index] = 1

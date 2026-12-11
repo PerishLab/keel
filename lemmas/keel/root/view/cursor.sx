@@ -1,0 +1,165 @@
+import keel.{place, pool}
+import keel.root.meta
+import keel.root.view.{bound, range, snapshot, stack}
+import keel.tree.order
+
+pub const idle: u64 = 0
+pub const live: u64 = 1
+pub const before: u64 = 2
+pub const after: u64 = 3
+
+pub struct Cursor {
+    pub root: u64
+    pub epoch: u64
+    range: range.Range
+    walk: stack.Walk
+}
+
+pub fn open(snap: &snapshot.Snapshot, span: range.Range) -> Option<Cursor> {
+    early !snap.active() || !span.valid() => Option.none
+    const walk = stack.open(snap.root, snap.width)?
+    Option.some(Cursor {
+        root: snap.root,
+        epoch: snap.epoch,
+        range: span,
+        walk,
+    })
+}
+
+pub fn full(snap: &snapshot.Snapshot) -> Option<Cursor> {
+    open(snap, range.full())
+}
+
+Cursor : Self {
+    pub fn valid(self: &Self) -> bool {
+        self.walk.path[stack.Lane.state.raw()] == live
+    }
+    pub fn key(self: &Self) -> &[u8] {
+        &self.walk.key[..self.walk.path[stack.Lane.head.raw()].as<usize>()]
+    }
+    pub fn value(self: &Self) -> &[u8] {
+        &self.walk.data[..self.walk.path[stack.Lane.size.raw()].as<usize>()]
+    }
+    pub fn depth(self: &Self) -> usize {
+        self.walk.path[stack.Lane.depth.raw()].as<usize>()
+    }
+    pub fn leaf(self: &Self) -> u64 {
+        self.walk.path[stack.Lane.leaf.raw()]
+    }
+    fn end(self: &var Self, mode: u64, tone: u64) -> u64 {
+        self.walk.reset()
+        self.walk.path[stack.Lane.state.raw()] = mode
+        tone
+    }
+    fn stop(self: &var Self, tone: u64, edge: u64) -> u64 {
+        early tone == order.Tone.miss.raw() => self.end(edge, tone)
+        self.end(idle, tone)
+    }
+    fn land(self: &var Self, edge: u64, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const quoted = self.walk.quote()
+        early quoted != order.Tone.pass.raw() => self.end(idle, quoted)
+        early !self.range.holds(self.key()) => self.end(edge, order.Tone.miss.raw())
+        const read = self.walk.value(ring, disk)
+        early read != order.Tone.pass.raw() => self.end(idle, read)
+        self.walk.path[stack.Lane.state.raw()] = live
+        order.Tone.pass.raw()
+    }
+    fn seat(self: &var Self, index: u64, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        self.walk.path[stack.Lane.index.raw()] = index
+        self.land(after, ring, disk)
+    }
+    fn mark(self: &var Self, index: u64, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        self.walk.path[stack.Lane.index.raw()] = index
+        self.land(before, ring, disk)
+    }
+    fn head(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        self.walk.clear()
+        const tone = self.walk.left(self.root, ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, after)
+        self.land(after, ring, disk)
+    }
+    fn tail(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        self.walk.clear()
+        const tone = self.walk.right(self.root, ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, before)
+        self.land(before, ring, disk)
+    }
+    fn climb(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const tone = stack.find(&var self.walk, target, ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, after)
+        const tally = order.count(&self.walk.body).as<u64>()
+        const strict = self.walk.path[stack.Lane.strict.raw()]
+        const found = self.walk.path[stack.Lane.found.raw()]
+        const shift = self.walk.path[stack.Lane.index.raw()] + order.pick(strict == 1 && found == 1, 1, 0)
+        early shift < tally => self.seat(shift, ring, disk)
+        const risen = self.walk.rise(ring, disk)
+        early risen != order.Tone.pass.raw() => self.stop(risen, after)
+        self.land(after, ring, disk)
+    }
+    fn drop(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const tone = stack.find(&var self.walk, target, ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, before)
+        const index = self.walk.path[stack.Lane.index.raw()]
+        const strict = self.walk.path[stack.Lane.strict.raw()]
+        const found = self.walk.path[stack.Lane.found.raw()]
+        early strict == 0 && found == 1 => self.mark(index, ring, disk)
+        early index > 0 => self.mark(index - 1, ring, disk)
+        const fallen = self.walk.fall(ring, disk)
+        early fallen != order.Tone.pass.raw() => self.stop(fallen, before)
+        self.land(before, ring, disk)
+    }
+    pub fn first(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(after, order.Tone.miss.raw())
+        const lower = self.range.lower.clone()
+        early lower.kind == bound.Kind.open.raw() => self.head(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = order.pick(lower.kind == bound.Kind.excluded.raw(), 1, 0)
+        self.climb(lower.slice(), ring, disk)
+    }
+    pub fn last(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(before, order.Tone.miss.raw())
+        const upper = self.range.upper.clone()
+        early upper.kind == bound.Kind.open.raw() => self.tail(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = order.pick(upper.kind == bound.Kind.excluded.raw(), 1, 0)
+        self.drop(upper.slice(), ring, disk)
+    }
+    pub fn seek(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(after, order.Tone.miss.raw())
+        early !self.range.lower.below(target) => self.first(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = 0
+        self.climb(target, ring, disk)
+    }
+    pub fn after(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(after, order.Tone.miss.raw())
+        early !self.range.lower.below(target) => self.first(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = 1
+        self.climb(target, ring, disk)
+    }
+    pub fn floor(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(before, order.Tone.miss.raw())
+        early !self.range.upper.above(target) => self.last(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = 0
+        self.drop(target, ring, disk)
+    }
+    pub fn under(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        early self.root == meta.none || self.range.empty() => self.end(before, order.Tone.miss.raw())
+        early !self.range.upper.above(target) => self.last(ring, disk)
+        self.walk.path[stack.Lane.strict.raw()] = 1
+        self.drop(target, ring, disk)
+    }
+    pub fn next(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const state = self.walk.path[stack.Lane.state.raw()]
+        early state == after => order.Tone.miss.raw()
+        early state == idle || state == before => self.first(ring, disk)
+        const tone = self.walk.next(ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, after)
+        self.land(after, ring, disk)
+    }
+    pub fn back(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const state = self.walk.path[stack.Lane.state.raw()]
+        early state == before => order.Tone.miss.raw()
+        early state == idle || state == after => self.last(ring, disk)
+        const tone = self.walk.back(ring, disk)
+        early tone != order.Tone.pass.raw() => self.stop(tone, before)
+        self.land(before, ring, disk)
+    }
+}
