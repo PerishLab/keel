@@ -144,6 +144,9 @@ Epoch : Self {
     pub fn pack(self: &Self) -> List<u8> {
         self.pages.pack()
     }
+    pub fn clone(self: &Self) -> Option<Epoch> {
+        widen(self, self.pages.tally().capacity, self.draft.fresh.limit())
+    }
     pub fn flush(self: &Self) -> u64 {
         self.root.flush
     }

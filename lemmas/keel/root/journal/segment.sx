@@ -1,0 +1,278 @@
+import keel.{page, place, seal, shape, slot}
+import keel.root.{free, meta}
+
+pub const magic: u64 = 0x4c41574c45454b31
+pub const version: u64 = 1
+pub const payload: usize = 80
+pub const minimum: u64 = 2
+const blank: u8 = 0
+const word: usize = 8
+
+enum Spot: usize {
+    magic = 0
+    version = 8
+    sector = 16
+    width = 24
+    anchor = 32
+    pages = 40
+    base = 48
+    epoch = 56
+    main = 64
+    twin = 72
+}
+
+Spot : Copy {}
+
+pub enum Status: u8 {
+    none = 0
+    shape = 1
+    bound = 2
+    magic = 3
+    version = 4
+    corrupt = 5
+    stray = 6
+    empty = 7
+    present = 8
+    stale = 9
+    order = 10
+    hole = 11
+    torn = 12
+    full = 13
+    reject = 14
+    fault = 15
+    conflict = 16
+    decode = 17
+    time = 18
+    busy = 19
+}
+
+Status : Copy {}
+
+pub struct Span {
+    pub anchor: u64
+    pub pages: u64
+}
+
+Span : Copy {}
+
+pub struct Segment {
+    pub anchor: u64
+    pub pages: u64
+    pub base: u64
+    pub epoch: u64
+    pub sector: usize
+    pub width: usize
+}
+
+Segment : Copy {}
+
+pub struct Loaded {
+    pub status: u8
+    pub head: Segment
+}
+
+Loaded : Copy {}
+
+pub fn zero(anchor: u64) -> Segment {
+    Segment { anchor, pages: 0, base: 0, epoch: 0, sector: 0, width: 0 }
+}
+
+pub fn make(base: u64, epoch: u64, form: shape.Shape) -> Option<Segment> {
+    early !shape.valid(form) => Option.none
+    const pages = (form.span / form.page).as<u64>()
+    Span { anchor: 0, pages }.open(form, base, epoch)
+}
+
+pub fn lift(fault: shape.Fault) -> u8 {
+    switch fault {
+        shape.Fault.none => Status.none.raw()
+        shape.Fault.reject => Status.reject.raw()
+        shape.Fault.align => Status.fault.raw()
+        shape.Fault.bound => Status.bound.raw()
+    }
+}
+
+pub fn fail(flaw: page.Flaw) -> u8 {
+    switch flaw {
+        page.Flaw.none => Status.none.raw()
+        page.Flaw.size => Status.shape.raw()
+        page.Flaw.magic => Status.magic.raw()
+        page.Flaw.version => Status.version.raw()
+        page.Flaw.stray => Status.stray.raw()
+        page.Flaw.role => Status.corrupt.raw()
+        page.Flaw.bound => Status.bound.raw()
+        page.Flaw.corrupt => Status.corrupt.raw()
+    }
+}
+
+pub fn tail(raw: &[u8], sector: usize) -> bool {
+    early sector == 0 || raw.len() < sector => false
+    meta.blank(&raw[raw.len() - sector..])
+}
+
+fn wipe(key: u64, disk: &var place.Place, code: u8) -> u8 {
+    Span { anchor: key, pages: 1 }.clear(disk)
+    code
+}
+
+Span : Self {
+    pub fn open(self: Self, form: shape.Shape, base: u64, epoch: u64) -> Option<Segment> {
+        early !shape.valid(form) || epoch == 0 => Option.none
+        const total = (form.span / form.page).as<u64>()
+        early self.pages < minimum || self.anchor > total => Option.none
+        early self.pages > total - self.anchor => Option.none
+        Option.some(Segment {
+            anchor: self.anchor,
+            pages: self.pages,
+            base,
+            epoch,
+            sector: form.sector,
+            width: form.page,
+        })
+    }
+    pub fn clear(self: Self, disk: &var place.Place) {
+        const cells = disk.form.page / disk.form.sector
+        for step in 0..self.pages {
+            const base = (self.anchor + step).as<usize>() * cells
+            for index in 0..cells {
+                disk.mark[base + index] = blank
+            }
+        }
+    }
+}
+
+fn decode(body: &[u8]) -> Segment {
+    Segment {
+        anchor: seal.read(body, Spot.anchor.raw(), word),
+        pages: seal.read(body, Spot.pages.raw(), word),
+        base: seal.read(body, Spot.base.raw(), word),
+        epoch: seal.read(body, Spot.epoch.raw(), word),
+        sector: seal.read(body, Spot.sector.raw(), word).as<usize>(),
+        width: seal.read(body, Spot.width.raw(), word).as<usize>(),
+    }
+}
+
+fn inspect(body: &[u8], form: shape.Shape, head: page.Head, out: &var Segment) -> u8 {
+    early seal.read(body, Spot.magic.raw(), word) != magic => Status.magic.raw()
+    early seal.read(body, Spot.version.raw(), word) != version => Status.version.raw()
+    const empty = List.filled(1, blank)
+    const sum = seal.digest(&body[..Spot.main.raw()], &empty[..0])
+    const main = seal.read(body, Spot.main.raw(), word)
+    const twin = seal.read(body, Spot.twin.raw(), word)
+    early sum.main != main || sum.twin != twin => Status.corrupt.raw()
+    const item = decode(body)
+    early item.anchor != head.page => Status.stray.raw()
+    early item.epoch != head.epoch || item.base != head.lsn => Status.corrupt.raw()
+    const check = item.valid(form)
+    early check != Status.none.raw() => check
+    *out = item
+    Status.none.raw()
+}
+
+pub fn unpack(raw: &[u8], expect: u64, form: shape.Shape, out: &var Segment) -> u8 {
+    early !shape.valid(form) || raw.len() != form.page => Status.shape.raw()
+    let head = slot.zero(form.page)
+    const flaw = page.unpack(raw, expect, &var head)
+    early flaw != page.Flaw.none => fail(flaw)
+    early head.role != page.Role.log || head.used != payload => Status.corrupt.raw()
+    const stop = page.header + payload
+    inspect(&raw[page.header..stop], form, head, out)
+}
+
+pub fn load(anchor: u64, disk: &var place.Place) -> Loaded {
+    early !shape.valid(disk.form) => Loaded { status: Status.shape.raw(), head: zero(anchor) }
+    const total = (disk.form.span / disk.form.page).as<u64>()
+    early anchor >= total => Loaded { status: Status.bound.raw(), head: zero(anchor) }
+    let raw = List.filled(disk.form.page, blank)
+    const fault = disk.read(anchor.as<usize>() * disk.form.page, &var raw)
+    early fault != shape.Fault.none => Loaded { status: lift(fault), head: zero(anchor) }
+    early meta.blank(&raw) => Loaded { status: Status.empty.raw(), head: zero(anchor) }
+    let out = zero(anchor)
+    const status = unpack(&raw, anchor, disk.form, &var out)
+    Loaded { status, head: out }
+}
+
+Segment : Self {
+    fn fresh(self: &Self, disk: &var place.Place, raw: &var [u8]) -> u8 {
+        const width = disk.form.page
+        for step in 0..self.pages {
+            const start = (self.anchor + step).as<usize>() * width
+            const fault = disk.read(start, raw)
+            early fault != shape.Fault.none => lift(fault)
+            early !meta.blank(raw) => Status.present.raw()
+            early !meta.blank(&disk.base[start..start + width]) => Status.present.raw()
+        }
+        Status.none.raw()
+    }
+    fn settled(self: &Self, disk: &place.Place) -> u8 {
+        early !free.clean(self.anchor, disk) => Status.corrupt.raw()
+        const width = disk.form.page
+        const start = self.anchor.as<usize>() * width
+        let found = zero(self.anchor)
+        const code = unpack(&disk.base[start..start + width], self.anchor, disk.form, &var found)
+        early code != Status.none.raw() => code
+        early !found.same(*self) => Status.corrupt.raw()
+        Status.none.raw()
+    }
+    pub fn format(self: &Self, disk: &var place.Place) -> u8 {
+        const check = (*self).valid(disk.form)
+        early check != Status.none.raw() => check
+        let raw = List.filled(disk.form.page, blank)
+        const clean = self.fresh(disk, &var raw)
+        early clean != Status.none.raw() => clean
+        const pack = self.pack(&var raw)
+        early pack != Status.none.raw() => pack
+        const offset = self.anchor.as<usize>() * disk.form.page
+        const wrote = disk.write(offset, &raw)
+        early wrote != shape.Fault.none => wipe(self.anchor, disk, lift(wrote))
+        const done = disk.sync()
+        early done != shape.Fault.none => wipe(self.anchor, disk, lift(done))
+        const solid = self.settled(disk)
+        early solid != Status.none.raw() => wipe(self.anchor, disk, solid)
+        Status.none.raw()
+    }
+    pub fn first(self: Self) -> u64 {
+        self.anchor + 1
+    }
+    pub fn stop(self: Self) -> u64 {
+        self.anchor + self.pages
+    }
+    pub fn same(self: Self, other: Segment) -> bool {
+        early self.anchor != other.anchor || self.pages != other.pages => false
+        early self.base != other.base || self.epoch != other.epoch => false
+        self.sector == other.sector && self.width == other.width
+    }
+    pub fn valid(self: Self, form: shape.Shape) -> u8 {
+        early !shape.valid(form) => Status.shape.raw()
+        early self.sector != form.sector || self.width != form.page => Status.shape.raw()
+        early self.epoch == 0 => Status.corrupt.raw()
+        const total = (form.span / form.page).as<u64>()
+        early self.pages < minimum || self.anchor > total => Status.bound.raw()
+        early self.pages > total - self.anchor => Status.bound.raw()
+        Status.none.raw()
+    }
+    pub fn pack(self: &Self, into: &var [u8]) -> u8 {
+        early !shape.page(self.width) || into.len() != self.width => Status.shape.raw()
+        early self.epoch == 0 || self.pages < minimum => Status.bound.raw()
+        let body = List.filled(payload, blank)
+        const empty = List.filled(1, blank)
+        seal.write(&var body, Spot.magic.raw(), magic, word)
+        seal.write(&var body, Spot.version.raw(), version, word)
+        seal.write(&var body, Spot.sector.raw(), self.sector.as<u64>(), word)
+        seal.write(&var body, Spot.width.raw(), self.width.as<u64>(), word)
+        seal.write(&var body, Spot.anchor.raw(), self.anchor, word)
+        seal.write(&var body, Spot.pages.raw(), self.pages, word)
+        seal.write(&var body, Spot.base.raw(), self.base, word)
+        seal.write(&var body, Spot.epoch.raw(), self.epoch, word)
+        const sum = seal.digest(&body[..Spot.main.raw()], &empty[..0])
+        seal.write(&var body, Spot.main.raw(), sum.main, word)
+        seal.write(&var body, Spot.twin.raw(), sum.twin, word)
+        const stamp = page.Stamp {
+            role: page.Role.log,
+            page: self.anchor,
+            epoch: self.epoch,
+            lsn: self.base,
+        }
+        fail(page.pack(stamp, &body, into))
+    }
+}

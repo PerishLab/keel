@@ -1,0 +1,187 @@
+import keel.{place, shape}
+import keel.root.command.{apply, clock, packet}
+import keel.root.journal.{batch, record, segment, writer}
+import keel.root.{meta, mount}
+import keel.tree.order
+
+const blank: u8 = 0
+
+pub struct Tally {
+    pub applied: usize
+    pub skipped: usize
+    pub trimmed: bool
+}
+
+Tally : Copy {}
+
+pub struct Outcome {
+    pub status: u8
+    pub water: clock.Water
+    pub head: segment.Segment
+    pub cursor: u64
+    pub tally: Tally
+}
+
+Outcome : Copy {}
+
+struct Point {
+    cursor: u64
+    lsn: u64
+    time: u64
+    applied: usize
+    skipped: usize
+}
+
+Point : Copy {}
+
+fn fail(status: u8, water: clock.Water, head: segment.Segment, cursor: u64) -> Outcome {
+    Outcome {
+        status,
+        water,
+        head,
+        cursor,
+        tally: Tally { applied: 0, skipped: 0, trimmed: false },
+    }
+}
+
+Point : Self {
+    fn done(self: Self, water: clock.Water, head: segment.Segment, trimmed: bool) -> Outcome {
+        Outcome {
+            status: segment.Status.none.raw(),
+            water,
+            head,
+            cursor: self.cursor,
+            tally: Tally { applied: self.applied, skipped: self.skipped, trimmed },
+        }
+    }
+}
+
+fn hard(status: u8) -> bool {
+    status == segment.Status.reject.raw() || status == segment.Status.fault.raw()
+}
+
+struct Watch {
+    start: u64
+    origin: u64
+    floor: u64
+}
+
+Watch : Copy {}
+
+Watch : Self {
+    fn behind(self: Self, head: segment.Segment, log: &var place.Place) -> u8 {
+        const width = head.width
+        const stop = head.stop()
+        early self.start >= stop => segment.Status.none.raw()
+        let raw = List.filled(width, blank)
+        let page = self.start
+        loop {
+            early page >= stop => break
+            const current = page
+            page += 1
+            const fault = log.read(current.as<usize>() * width, &var raw)
+            early fault != shape.Fault.none => segment.lift(fault)
+            const seen = record.peek(&raw, current, head)
+            const part = seen.status == segment.Status.none.raw() && seen.origin == self.origin
+            early part => continue
+            early !segment.tail(&raw, head.sector) => segment.Status.hole.raw()
+            const match = seen.status == segment.Status.none.raw() && seen.origin == current && seen.lsn > self.floor
+            early !match => continue
+            const check = record.read(current, head, log)
+            early check.status == segment.Status.none.raw() => segment.Status.hole.raw()
+            early hard(check.status) => check.status
+        }
+        segment.Status.none.raw()
+    }
+}
+
+struct State {
+    head: segment.Segment
+    check: meta.Meta
+}
+
+State : Copy {}
+
+State : Self {
+    fn stop(self: Self, point: Point, water: clock.Water) -> Outcome {
+        early point.lsn < self.check.lsn => fail(segment.Status.stale.raw(), water, self.head, point.cursor)
+        point.done(water, self.head, false)
+    }
+    fn broken(self: Self, point: Point, log: &var place.Place) -> u8 {
+        const watch = Watch { start: point.cursor + 1, origin: point.cursor, floor: point.lsn }
+        const after = watch.behind(self.head, log)
+        early after == segment.Status.hole.raw() => segment.Status.corrupt.raw()
+        early after != segment.Status.none.raw() => after
+        early point.lsn < self.check.lsn => segment.Status.stale.raw()
+        segment.Status.none.raw()
+    }
+    fn halt(self: Self, point: Point, water: clock.Water, log: &var place.Place) -> Outcome {
+        const watch = Watch { start: point.cursor + 1, origin: self.head.anchor, floor: point.lsn }
+        const after = watch.behind(self.head, log)
+        early after != segment.Status.none.raw() => fail(after, water, self.head, point.cursor)
+        self.stop(point, water)
+    }
+    fn clip(self: Self, point: Point, water: clock.Water, log: &var place.Place) -> Outcome {
+        const after = self.broken(point, log)
+        early after != segment.Status.none.raw() => fail(after, water, self.head, point.cursor)
+        point.done(water, self.head, true)
+    }
+    fn scan(self: Self, seed: apply.Runner, log: &var place.Place, store: &var writer.Store) -> Outcome {
+        let runner = seed
+        let point = Point { cursor: self.head.first(), lsn: self.head.base, time: 0, applied: 0, skipped: 0 }
+        const limit = self.head.stop()
+        loop {
+            early point.cursor >= limit => break
+            const got = record.read(point.cursor, self.head, log)
+            early got.status == segment.Status.empty.raw() => self.halt(point, runner.water(), log)
+            early hard(got.status) => fail(got.status, runner.water(), self.head, point.cursor)
+            early got.status != segment.Status.none.raw() && !got.torn => fail(segment.Status.corrupt.raw(), runner.water(), self.head, point.cursor)
+            early got.status != segment.Status.none.raw() => self.clip(point, runner.water(), log)
+            const item = got.record.meta
+            early item.lsn != point.lsn + 1 => fail(segment.Status.order.raw(), runner.water(), self.head, point.cursor)
+            const parsed = packet.unpack(&got.record.body)
+            early parsed.fault != packet.Fault.none.raw() => fail(segment.Status.decode.raw(), runner.water(), self.head, point.cursor)
+            const stamp = parsed.frame.stamp.time
+            early stamp < point.time => fail(segment.Status.time.raw(), runner.water(), self.head, point.cursor)
+            point.time = stamp
+            point.lsn = item.lsn
+            point.cursor += item.parts.as<u64>()
+            const past = item.lsn <= self.check.lsn
+            point.skipped += order.pick(past, 1, 0).as<usize>()
+            runner.time = order.pick(past, stamp, runner.time)
+            early past => continue
+            runner = runner.load(&got.record.body)
+            const receipt = runner.execute(&var store.disk, &var store.ring, &var store.pages)
+            early !receipt.pass() => fail(batch.map(receipt.status), runner.water(), self.head, point.cursor)
+            point.applied += 1
+        }
+        self.stop(point, runner.water())
+    }
+}
+
+pub fn recover(anchor: u64, check: meta.Meta, log: &var place.Place, store: &var writer.Store) -> Outcome {
+    const origin = clock.from(check.tree, check.epoch, check.lsn, 0)
+    early (&check).valid(store.disk.form) != meta.Status.none => fail(segment.Status.shape.raw(), origin, segment.zero(anchor), anchor)
+    early store.disk.form.page != store.ring.form.page => fail(segment.Status.shape.raw(), origin, segment.zero(anchor), anchor)
+    const loaded = segment.load(anchor, log)
+    early loaded.status != segment.Status.none.raw() => fail(loaded.status, origin, loaded.head, anchor)
+    early loaded.head.base > check.lsn => fail(segment.Status.hole.raw(), origin, loaded.head, loaded.head.first())
+    switch apply.open(origin, store.disk.form.page) {
+        Option.none => fail(segment.Status.bound.raw(), origin, loaded.head, loaded.head.first())
+        Option.some(built) => State { head: loaded.head, check }.scan(built, log, store)
+    }
+}
+
+fn lift(code: usize) -> u8 {
+    early code == meta.Status.none.raw() => segment.Status.none.raw()
+    early code == meta.Status.reject.raw() => segment.Status.reject.raw()
+    early code == meta.Status.empty.raw() => segment.Status.empty.raw()
+    segment.Status.corrupt.raw()
+}
+
+pub fn boot(anchor: u64, log: &var place.Place, store: &var writer.Store) -> Outcome {
+    const mounted = mount.recover(&var store.disk)
+    const status = lift(mounted.status.raw())
+    early status != segment.Status.none.raw() => fail(status, clock.origin(), segment.zero(anchor), anchor)
+    recover(anchor, mounted.receipt.meta, log, store)
+}
