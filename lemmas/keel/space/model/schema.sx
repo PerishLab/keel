@@ -1,3 +1,4 @@
+import keel.seal
 import keel.space.model.{field, key, tuple}
 import keel.tree.order
 
@@ -213,6 +214,23 @@ Schema : Self {
         out.links = key.store(&out.links, total * Meta.slots.raw(), &pack)
         out.tables[Meta.links.raw()] = (total + 1).as<u64>()
         Option.some(out)
+    }
+    pub fn claims(self: &Self, name: Text) -> bool {
+        const label = field.text(name)
+        for spot in 0..self.tables[Meta.tables.raw()].as<usize>() {
+            const at = (spot + 1) * Meta.wide.raw()
+            early self.scan(self.tables[at].as<u16>(), label.slice()) => true
+        }
+        false
+    }
+    pub fn digest(self: &Self) -> seal.Sum {
+        const names = self.tables[Meta.names.raw()].as<usize>()
+        const start = seal.digest(&self.names[..names], &self.names[..0])
+        const first = seal.words(start, &self.tables)
+        const second = seal.words(first, &self.specs)
+        const third = seal.words(second, &self.marks)
+        const fourth = seal.words(third, &self.links)
+        seal.words(fourth, &self.slots)
     }
     pub fn valid(self: &Self) -> bool {
         const step = Meta.wide.raw()

@@ -1,6 +1,6 @@
 import keel.{page, place, pool}
 import keel.root.{meta, swap}
-import keel.root.view.stack
+import keel.root.view.{prefix, stack}
 import keel.space.epoch
 import keel.tree.order
 
@@ -20,9 +20,10 @@ pub struct Snapshot {
     pub token: u64
     pub width: usize
     state: u8
+    lead: List<u8>
 }
 
-fn empty(tone: u64) -> Value {
+pub fn value(tone: u64) -> Value {
     Value { tone, size: 0, data: List.filled(1, blank) }
 }
 
@@ -36,6 +37,7 @@ pub fn hold(root: u64, age: u64, width: usize, clock: &var epoch.Epoch) -> Optio
         token,
         width,
         state: live,
+        lead: List.filled(0, blank),
     })
 }
 
@@ -68,19 +70,30 @@ Snapshot : Self {
         self.token = 0
         epoch.Status.none
     }
+    pub fn scope(self: Self, head: &[u8]) -> Snapshot {
+        Snapshot { lead: prefix.copy(head), ..self }
+    }
+    pub fn head(self: &Self) -> &[u8] {
+        &self.lead
+    }
     pub fn get(self: &Self, key: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> Value {
-        early self.state != live => empty(order.Tone.deny.raw())
-        early key.len() > order.key(self.width) => empty(order.Tone.deny.raw())
-        early self.root == meta.none => empty(order.Tone.miss.raw())
+        early self.lead.len() == 0 => self.read(key, ring, disk)
+        const full = prefix.join(&self.lead, key)
+        self.read(&full, ring, disk)
+    }
+    fn read(self: &Self, key: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> Value {
+        early self.state != live => value(order.Tone.deny.raw())
+        early key.len() > order.key(self.width) => value(order.Tone.deny.raw())
+        early self.root == meta.none => value(order.Tone.miss.raw())
         switch stack.open(self.root, self.width) {
-            Option.none => empty(order.Tone.fault.raw())
+            Option.none => value(order.Tone.fault.raw())
             Option.some(item) => {
                 let walk = item
                 const tone = stack.find(&var walk, key, ring, disk)
-                early tone != order.Tone.pass.raw() => empty(tone)
-                early walk.path[stack.Lane.found.raw()] == 0 => empty(order.Tone.miss.raw())
+                early tone != order.Tone.pass.raw() => value(tone)
+                early walk.path[stack.Lane.found.raw()] == 0 => value(order.Tone.miss.raw())
                 const got = walk.value(ring, disk)
-                early got != order.Tone.pass.raw() => empty(got)
+                early got != order.Tone.pass.raw() => value(got)
                 const size = walk.path[stack.Lane.size.raw()].as<usize>()
                 Value { tone: order.Tone.pass.raw(), size, data: walk.data }
             }

@@ -1,0 +1,142 @@
+import keel.root.command.stamp
+import keel.root.gate.actor
+import keel.space.model.{field, key, record, schema, tuple}
+import keel.tree.order
+
+const word: usize = 8
+const blank: u8 = 0
+const ceiling: u64 = 0xffffffffffffffff
+
+enum Slot: usize {
+    entity = 0
+    scope = 32
+    birth = 64
+    first = 96
+    last = 104
+    recent = 136
+    revision = 144
+    state = 152
+    width = 153
+}
+
+Slot : Copy {}
+
+pub struct Note {
+    pub actor: [u8; 32]
+    pub time: u64
+}
+
+Note : Copy {}
+
+pub struct Head {
+    pub entity: [u8; 32]
+    pub scope: [u8; 32]
+    pub birth: Note
+    pub last: Note
+    pub revision: u64
+    pub live: bool
+}
+
+Head : Copy {}
+
+pub struct Target {
+    pub table: u16
+    pub primary: tuple.Tuple
+}
+
+pub struct Change {
+    verb: actor.Action
+    table: u16
+    revision: u64
+    target: tuple.Tuple
+    body: record.Record
+}
+
+pub fn create(table: u16, body: record.Record) -> Change {
+    Change { verb: actor.Action.create, table, revision: 0, target: tuple.open(), body }
+}
+
+pub fn update(target: Target, body: record.Record, revision: u64) -> Change {
+    Change { verb: actor.Action.update, table: target.table, revision, target: target.primary, body }
+}
+
+pub fn erase(target: Target, revision: u64) -> Change {
+    Change { verb: actor.Action.erase, table: target.table, revision, target: target.primary, body: record.open() }
+}
+
+pub fn birth(realm: [u8; 32], mark: stamp.Stamp, lsn: u64, primary: &[u8]) -> Head {
+    let entity = stamp.zero
+    mark.mix(lsn, primary, &var entity)
+    key.write(&var entity, 0, lsn, word)
+    const note = Note { actor: mark.actor, time: mark.time }
+    Head { entity, scope: realm, birth: note, last: note, revision: 1, live: true }
+}
+
+pub fn pack(item: Head) -> List<u8> {
+    let raw = List.filled(Slot.width.raw(), blank)
+    key.paste(&var raw, Slot.entity.raw(), &item.entity)
+    key.paste(&var raw, Slot.scope.raw(), &item.scope)
+    key.paste(&var raw, Slot.birth.raw(), &item.birth.actor)
+    key.write(&var raw, Slot.first.raw(), item.birth.time, word)
+    key.paste(&var raw, Slot.last.raw(), &item.last.actor)
+    key.write(&var raw, Slot.recent.raw(), item.last.time, word)
+    key.write(&var raw, Slot.revision.raw(), item.revision, word)
+    raw[Slot.state.raw()] = order.pick(item.live, 1, 0).as<u8>()
+    raw
+}
+
+fn named(raw: &[u8], at: usize) -> [u8; 32] {
+    let out = stamp.zero
+    (&var out).copy(&raw[at..at + stamp.width])
+    out
+}
+
+pub fn unpack(raw: &[u8]) -> Option<Head> {
+    early raw.len() != Slot.width.raw() => Option.none
+    const birth = Note { actor: named(raw, Slot.birth.raw()), time: key.read(raw, Slot.first.raw(), word) }
+    const last = Note { actor: named(raw, Slot.last.raw()), time: key.read(raw, Slot.recent.raw(), word) }
+    const revision = key.read(raw, Slot.revision.raw(), word)
+    const state = raw[Slot.state.raw()]
+    early state > 1 || revision == 0 => Option.none
+    early last.time < birth.time || birth.time == 0 => Option.none
+    early !actor.named(&birth.actor) || !actor.named(&last.actor) => Option.none
+    const scope = named(raw, Slot.scope.raw())
+    early !actor.named(&scope) => Option.none
+    Option.some(Head { entity: named(raw, Slot.entity.raw()), scope, birth, last, revision, live: state == 1 })
+}
+
+Head : Self {
+    pub fn step(self: Self, verb: actor.Action, mark: stamp.Stamp, revision: u64) -> Option<Head> {
+        early !self.live || self.revision != revision => Option.none
+        early revision == ceiling || mark.time <= self.last.time => Option.none
+        const last = Note { actor: mark.actor, time: mark.time }
+        Option.some(Head { last, revision: revision + 1, live: verb != actor.Action.erase, ..self })
+    }
+}
+
+Change : Self {
+    pub fn resource(self: &Self) -> u16 {
+        self.table
+    }
+    pub fn action(self: &Self) -> actor.Action {
+        self.verb
+    }
+    pub fn expected(self: &Self) -> u64 {
+        self.revision
+    }
+    pub fn row(self: &Self) -> &record.Record {
+        &self.body
+    }
+    pub fn target(self: &Self) -> &tuple.Tuple {
+        &self.target
+    }
+    pub fn primary(self: &Self, model: &schema.Schema) -> Option<List<u8>> {
+        early self.verb == actor.Action.create => self.body.key(model, self.table)
+        record.encode(model, self.table, &self.target)
+    }
+    pub fn check(self: &Self, model: &schema.Schema) -> u8 {
+        early !model.has(self.table) => field.Status.shape.raw()
+        early self.verb == actor.Action.erase => field.Status.none.raw()
+        self.body.check(model, self.table)
+    }
+}

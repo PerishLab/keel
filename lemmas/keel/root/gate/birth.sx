@@ -1,0 +1,151 @@
+import keel.root.command.{entry, stamp}
+import keel.root.engine.kernel
+import keel.root.gate.{actor, scope}
+import keel.root.view.snapshot
+import keel.seal
+import keel.space.epoch
+import keel.space.model.{field, key, schema}
+import keel.tree.order
+
+const word: usize = 8
+const blank: u8 = 0
+
+enum Slot: usize {
+    identity = 0
+    owner = 32
+    time = 64
+    main = 72
+    twin = 80
+    width = 88
+}
+
+Slot : Copy {}
+
+pub struct Bootstrap {
+    pub root: actor.Operator
+}
+
+pub struct Seal {
+    pub estate: [u8; 32]
+    pub root: [u8; 32]
+    pub time: u64
+    pub model: seal.Sum
+}
+
+Seal : Copy {}
+
+pub struct State {
+    pub status: u8
+    pub record: Option<Seal>
+}
+
+fn stop(status: u8) -> State {
+    State { status, record: Option.none }
+}
+
+fn pack(item: Seal) -> List<u8> {
+    let raw = List.filled(Slot.width.raw(), blank)
+    key.paste(&var raw, Slot.identity.raw(), &item.estate)
+    key.paste(&var raw, Slot.owner.raw(), &item.root)
+    key.write(&var raw, Slot.time.raw(), item.time, word)
+    key.write(&var raw, Slot.main.raw(), item.model.main, word)
+    key.write(&var raw, Slot.twin.raw(), item.model.twin, word)
+    raw
+}
+
+fn unpack(raw: &[u8]) -> Option<Seal> {
+    early raw.len() != Slot.width.raw() => Option.none
+    let estate = stamp.zero
+    let root = stamp.zero
+    (&var estate).copy(&raw[Slot.identity.raw()..Slot.owner.raw()])
+    (&var root).copy(&raw[Slot.owner.raw()..Slot.time.raw()])
+    early !actor.named(&estate) || !actor.named(&root) => Option.none
+    const model = seal.Sum { main: key.read(raw, Slot.main.raw(), word), twin: key.read(raw, Slot.twin.raw(), word) }
+    const tick = key.read(raw, Slot.time.raw(), word)
+    early tick == 0 => Option.none
+    Option.some(Seal { estate, root, time: tick, model })
+}
+
+pub fn read(digest: seal.Sum, engine: &var kernel.Engine) -> State {
+    const target = scope.slot(scope.Space.seal, 0)
+    const current = switch engine.snapshot() {
+        Option.none => stop(field.Status.fault.raw())
+        Option.some(snap) => inspect(&target, snap, engine)
+    }
+    const status = current.status
+    switch current.record {
+        Option.none => stop(status)
+        Option.some(item) => {
+            early item.model.main != digest.main || item.model.twin != digest.twin => stop(scope.Status.mismatch.raw())
+            State { status: scope.Status.sealed.raw(), record: Option.some(item) }
+        }
+    }
+}
+
+fn inspect(target: &[u8], snap: snapshot.Snapshot, engine: &var kernel.Engine) -> State {
+    let held = snap
+    const got = engine.read(&held, target)
+    early engine.release(&var held) != epoch.Status.none => stop(field.Status.fault.raw())
+    early got.tone == order.Tone.miss.raw() && engine.water().lsn == 0 => stop(scope.Status.unsealed.raw())
+    early got.tone != order.Tone.pass.raw() => stop(field.Status.corrupt.raw())
+    switch unpack(got.slice()) {
+        Option.none => stop(field.Status.corrupt.raw())
+        Option.some(item) => State { status: scope.Status.sealed.raw(), record: Option.some(item) }
+    }
+}
+
+fn clean(claim: actor.Claim, model: &schema.Schema) -> bool {
+    early !actor.named(&claim.estate) => false
+    early !model.valid() => false
+    early model.claims("entity_id") || model.claims("scope_id") || model.claims("revision") => false
+    early model.claims("created_at") || model.claims("created_by") => false
+    !model.claims("updated_at") && !model.claims("updated_by") && !model.claims("expected_revision")
+}
+
+pub fn boot(request: &Bootstrap, model: &schema.Schema, engine: &var kernel.Engine) -> State {
+    const claim = request.root.claims()
+    early !claim.core => stop(scope.Status.denied.raw())
+    early !clean(claim, model) => stop(scope.Status.reserved.raw())
+    const digest = model.digest()
+    const current = read(digest, engine)
+    const status = current.status
+    switch current.record {
+        Option.some(item) => {
+            early order.rank(&item.estate, &claim.estate) != 0 => stop(scope.Status.mismatch.raw())
+            early order.rank(&item.root, &claim.actor) != 0 => stop(scope.Status.mismatch.raw())
+            State { status, record: Option.some(item) }
+        }
+        Option.none => {
+            early status != scope.Status.unsealed.raw() => stop(status)
+            (Rite { claim, model: digest }).start(engine)
+        }
+    }
+}
+
+struct Rite {
+    claim: actor.Claim
+    model: seal.Sum
+}
+
+Rite : Self {
+    fn start(self: Self, engine: &var kernel.Engine) -> State {
+        switch self.run(engine) {
+            Option.none => stop(field.Status.fault.raw())
+            Option.some(done) => done
+        }
+    }
+    fn run(self: Self, engine: &var kernel.Engine) -> Option<State> {
+        const mark = scope.mark(self.claim.actor, engine)?
+        self.write(mark, engine)
+    }
+    fn write(self: Self, mark: stamp.Stamp, engine: &var kernel.Engine) -> Option<State> {
+        const item = Seal { estate: self.claim.estate, root: self.claim.actor, time: mark.time, model: self.model }
+        const target = scope.slot(scope.Space.seal, 0)
+        const body = pack(item)
+        const test = entry.open().absent(&target)?
+        const list = test.push(entry.Kind.put.raw(), &target, &body)?
+        const done = engine.write(mark, &list)
+        early !done.pass() => Option.some(stop(field.Status.fault.raw()))
+        Option.some(State { status: field.Status.none.raw(), record: Option.some(item) })
+    }
+}

@@ -1,0 +1,64 @@
+import keel.root.command.stamp
+import keel.tree.order
+
+const blank: u64 = 0
+const bits: u64 = 8
+const mask: u8 = 15
+
+pub enum Action: u8 {
+    read = 1
+    create = 2
+    update = 4
+    erase = 8
+}
+
+Action : Copy {}
+
+pub struct Claim {
+    pub actor: [u8; 32]
+    pub scope: [u8; 32]
+    pub estate: [u8; 32]
+    pub core: bool
+}
+
+Claim : Copy {}
+
+pub struct Grant {
+    pub table: u16
+    pub mask: u8
+}
+
+Grant : Copy {}
+
+pub struct Operator {
+    claim: Claim
+    grants: List<u64>
+}
+
+pub fn named(item: &[u8; 32]) -> bool {
+    order.rank(item, &stamp.zero) != 0
+}
+
+pub fn verified(claim: Claim, grants: &[Grant]) -> Option<Operator> {
+    early !named(&claim.actor) || !named(&claim.scope) || !named(&claim.estate) => Option.none
+    let list = List.filled(grants.len(), blank)
+    for spot in 0..grants.len() {
+        const item = grants[spot]
+        early item.table == 0 || item.mask == 0 || (item.mask & mask) != item.mask => Option.none
+        list[spot] = (item.table.as<u64>() << bits) | item.mask.as<u64>()
+    }
+    Option.some(Operator { claim, grants: list })
+}
+
+Operator : Self {
+    pub fn claims(self: &Self) -> Claim {
+        self.claim
+    }
+    pub fn allows(self: &Self, table: u16, verb: Action) -> bool {
+        for spot in 0..self.grants.len() {
+            const item = self.grants[spot]
+            early (item >> bits).as<u16>() == table && (item.as<u8>() & verb.raw()) != 0 => true
+        }
+        false
+    }
+}

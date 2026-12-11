@@ -1,6 +1,6 @@
 import keel.{place, pool}
 import keel.root.meta
-import keel.root.view.{bound, range, snapshot, stack}
+import keel.root.view.{bound, prefix, range, snapshot, stack}
 import keel.tree.order
 
 pub const idle: u64 = 0
@@ -13,6 +13,7 @@ pub struct Cursor {
     pub epoch: u64
     range: range.Range
     walk: stack.Walk
+    lead: List<u8>
 }
 
 pub fn open(snap: &snapshot.Snapshot, span: range.Range) -> Option<Cursor> {
@@ -21,8 +22,9 @@ pub fn open(snap: &snapshot.Snapshot, span: range.Range) -> Option<Cursor> {
     Option.some(Cursor {
         root: snap.root,
         epoch: snap.epoch,
-        range: span,
+        range: prefix.within(snap.head(), span),
         walk,
+        lead: prefix.copy(snap.head()),
     })
 }
 
@@ -34,8 +36,13 @@ Cursor : Self {
     pub fn valid(self: &Self) -> bool {
         self.walk.path[stack.Lane.state.raw()] == live
     }
-    pub fn key(self: &Self) -> &[u8] {
+    fn raw(self: &Self) -> &[u8] {
         &self.walk.key[..self.walk.path[stack.Lane.head.raw()].as<usize>()]
+    }
+    pub fn key(self: &Self) -> &[u8] {
+        const size = self.walk.path[stack.Lane.head.raw()].as<usize>()
+        early size < self.lead.len() => &self.walk.key[..0]
+        &self.walk.key[self.lead.len()..size]
     }
     pub fn value(self: &Self) -> &[u8] {
         &self.walk.data[..self.walk.path[stack.Lane.size.raw()].as<usize>()]
@@ -58,7 +65,7 @@ Cursor : Self {
     fn land(self: &var Self, edge: u64, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         const quoted = self.walk.quote()
         early quoted != order.Tone.pass.raw() => self.end(idle, quoted)
-        early !self.range.holds(self.key()) => self.end(edge, order.Tone.miss.raw())
+        early !self.range.holds(self.raw()) => self.end(edge, order.Tone.miss.raw())
         const read = self.walk.value(ring, disk)
         early read != order.Tone.pass.raw() => self.end(idle, read)
         self.walk.path[stack.Lane.state.raw()] = live
@@ -124,27 +131,31 @@ Cursor : Self {
     }
     pub fn seek(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         early self.root == meta.none || self.range.empty() => self.end(after, order.Tone.miss.raw())
-        early !self.range.lower.below(target) => self.first(ring, disk)
+        const key = prefix.join(&self.lead, target)
+        early !self.range.lower.below(&key) => self.first(ring, disk)
         self.walk.path[stack.Lane.strict.raw()] = 0
-        self.climb(target, ring, disk)
+        self.climb(&key, ring, disk)
     }
     pub fn after(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         early self.root == meta.none || self.range.empty() => self.end(after, order.Tone.miss.raw())
-        early !self.range.lower.below(target) => self.first(ring, disk)
+        const key = prefix.join(&self.lead, target)
+        early !self.range.lower.below(&key) => self.first(ring, disk)
         self.walk.path[stack.Lane.strict.raw()] = 1
-        self.climb(target, ring, disk)
+        self.climb(&key, ring, disk)
     }
     pub fn floor(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         early self.root == meta.none || self.range.empty() => self.end(before, order.Tone.miss.raw())
-        early !self.range.upper.above(target) => self.last(ring, disk)
+        const key = prefix.join(&self.lead, target)
+        early !self.range.upper.above(&key) => self.last(ring, disk)
         self.walk.path[stack.Lane.strict.raw()] = 0
-        self.drop(target, ring, disk)
+        self.drop(&key, ring, disk)
     }
     pub fn under(self: &var Self, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         early self.root == meta.none || self.range.empty() => self.end(before, order.Tone.miss.raw())
-        early !self.range.upper.above(target) => self.last(ring, disk)
+        const key = prefix.join(&self.lead, target)
+        early !self.range.upper.above(&key) => self.last(ring, disk)
         self.walk.path[stack.Lane.strict.raw()] = 1
-        self.drop(target, ring, disk)
+        self.drop(&key, ring, disk)
     }
     pub fn next(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         const state = self.walk.path[stack.Lane.state.raw()]
