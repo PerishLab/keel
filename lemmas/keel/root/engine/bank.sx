@@ -1,0 +1,82 @@
+import keel.{place, shape}
+import keel.root.{free, meta, mount, swap}
+import keel.root.journal.segment
+import keel.space.map
+
+const blank: u8 = 0
+pub const pair: u64 = 2
+
+pub fn slot(turn: u64, span: u64) -> u64 {
+    early meta.side(turn) == 0 => meta.slots
+    meta.slots + span
+}
+
+struct Seed {
+    capacity: u64
+    need: u64
+}
+
+Seed : Copy {}
+
+Seed : Self {
+    fn clean(self: Self, disk: &var place.Place, raw: &var [u8]) -> meta.Status {
+        const width = disk.form.page
+        for index in 0..self.capacity {
+            const start = index.as<usize>() * width
+            const fault = disk.read(start, raw)
+            early fault != shape.Fault.none => meta.lift(fault)
+            early !meta.blank(raw) => meta.Status.present
+            early !meta.blank(&disk.base[start..start + width]) => meta.Status.present
+        }
+        meta.Status.none
+    }
+    fn drop(self: Self, disk: &var place.Place, status: meta.Status) -> meta.Status {
+        segment.Span { anchor: 0, pages: 1 }.clear(disk)
+        early self.need == 0 => status
+        status
+    }
+}
+
+pub fn format(banks: u64, disk: &var place.Place) -> meta.Status {
+    early !shape.valid(disk.form) || banks < pair => meta.Status.shape
+    const capacity = (disk.form.span / disk.form.page).as<u64>()
+    const need = meta.need(capacity, disk.form.page)
+    early need == 0 || capacity <= meta.slots + need * banks => meta.Status.bound
+    const seed = Seed { capacity, need }
+    let raw = List.filled(disk.form.page, blank)
+    const fresh = seed.clean(disk, &var raw)
+    early fresh != meta.Status.none => fresh
+    switch map.open(capacity, meta.slots) {
+        Option.none => meta.Status.bound
+        Option.some(pages) => {
+            let table = pages
+            const took = swap.reserve(need * banks, &var table)
+            early took != meta.Status.none => took
+            const item = meta.Meta {
+                epoch: 0,
+                tree: meta.none,
+                free: meta.slots,
+                span: need,
+                capacity,
+                lsn: 0,
+            }
+            const packed = table.pack()
+            const saved = free.open(item).save(disk, &packed)
+            early saved != meta.Status.none => saved
+            const first = disk.sync()
+            early first != shape.Fault.none => meta.lift(first)
+            const solid = free.open(item).solid(disk)
+            early solid != meta.Status.none => solid
+            const wrap = (&item).pack(disk.form, &var raw)
+            early wrap != meta.Status.none => wrap
+            const wrote = disk.write(0, &raw)
+            early wrote != shape.Fault.none => meta.lift(wrote)
+            const done = disk.sync()
+            early done != shape.Fault.none => seed.drop(disk, meta.lift(done))
+            const check = mount.recover(disk)
+            const good = check.status == meta.Status.none && (&check.receipt.meta).matches(item)
+            early !good => seed.drop(disk, meta.Status.corrupt)
+            meta.Status.none
+        }
+    }
+}

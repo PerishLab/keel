@@ -71,7 +71,7 @@ fn clean(count: u64, disk: &var place.Place, raw: &var [u8]) -> meta.Status {
     meta.Status.none
 }
 
-fn reserve(need: u64, pages: &var map.Map) -> meta.Status {
+pub fn reserve(need: u64, pages: &var map.Map) -> meta.Status {
     for step in 0..need {
         const want = meta.slots + step
         const got = pages.claim()
@@ -186,10 +186,7 @@ Gate : Self {
         clear(lane, disk)
         self.halt(status)
     }
-    pub fn stage(self: &var Self, next: meta.Meta) -> meta.Status {
-        early self.phase != idle => meta.Status.busy
-        early self.state.epoch == meta.none => meta.Status.bound
-        early next.epoch != self.state.epoch + 1 => meta.Status.stale
+    fn load(self: &var Self, next: meta.Meta) -> meta.Status {
         early next.lsn < self.state.lsn => meta.Status.stale
         early next.capacity < self.state.capacity => meta.Status.bound
         const check = (&next).valid(self.form)
@@ -202,6 +199,19 @@ Gate : Self {
         self.draft.lsn = next.lsn
         self.phase = staged
         meta.Status.none
+    }
+    pub fn stage(self: &var Self, next: meta.Meta) -> meta.Status {
+        early self.phase != idle => meta.Status.busy
+        early self.state.epoch == meta.none => meta.Status.bound
+        early next.epoch != self.state.epoch + 1 => meta.Status.stale
+        self.load(next)
+    }
+    pub fn advance(self: &var Self, next: meta.Meta) -> meta.Status {
+        early self.phase != idle => meta.Status.busy
+        early self.state.epoch == meta.none => meta.Status.bound
+        early next.epoch <= self.state.epoch => meta.Status.stale
+        early meta.side(next.epoch) == self.slot() => meta.Status.order
+        self.load(next)
     }
     pub fn abort(self: &var Self) -> meta.Status {
         early self.phase == idle => meta.Status.idle

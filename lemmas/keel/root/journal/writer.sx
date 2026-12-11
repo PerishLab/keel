@@ -17,6 +17,7 @@ pub struct Store {
 pub struct Writer {
     pub head: segment.Segment
     pub water: clock.Water
+    pub prior: clock.Water
     pub cursor: u64
     pub rounds: usize
     pub records: usize
@@ -26,6 +27,7 @@ struct Tally {
     applied: usize
     failed: usize
     water: clock.Water
+    prior: clock.Water
 }
 
 Tally : Copy {}
@@ -48,7 +50,7 @@ pub fn open(head: segment.Segment, water: clock.Water, cursor: u64) -> Option<Wr
     early cursor < head.first() || cursor > head.stop() => Option.none
     early water.lsn < head.base => Option.none
     early water.root != meta.none && water.root < meta.slots => Option.none
-    Option.some(Writer { head, water, cursor, rounds: 0, records: 0 })
+    Option.some(Writer { head, water, prior: water, cursor, rounds: 0, records: 0 })
 }
 
 pub fn create(cursor: u64, head: segment.Segment, water: clock.Water, log: &var place.Place) -> Option<Writer> {
@@ -83,27 +85,39 @@ fn keep(wire: &[u8], pass: bool, frames: batch.Batch) -> batch.Batch {
     }
 }
 
+pub fn choose(take: bool, left: clock.Water, right: clock.Water) -> clock.Water {
+    clock.Water {
+        root: order.pick(take, left.root, right.root),
+        epoch: order.pick(take, left.epoch, right.epoch),
+        lsn: order.pick(take, left.lsn, right.lsn),
+        time: order.pick(take, left.time, right.time),
+    }
+}
+
 fn roll(group: &batch.Batch, seed: apply.Runner, store: &var Store, built: epoch.Epoch) -> Draft {
     let runner = seed
+    let prior = runner.water()
     let clone = built
     let frames = batch.open()
     let state = List.filled(group.size(), segment.Status.none.raw())
     let applied: usize = 0
     let failed: usize = 0
     for index in 0..group.size() {
+        const before = runner.water()
         const tried = attempt(group.slice(index), runner, store, &var clone)
         state[index] = tried.code
         const pass = tried.code == segment.Status.none.raw()
         applied += order.pick(pass, 1, 0).as<usize>()
         failed += order.pick(pass, 0, 1).as<usize>()
+        prior = choose(pass, before, prior)
         frames = keep(&tried.wire, pass, frames)
         runner = tried.runner
     }
-    const tally = Tally { applied, failed, water: runner.water() }
+    const tally = Tally { applied, failed, water: runner.water(), prior }
     Draft { tally, frames, state, pages: clone }
 }
 
-fn measure(width: usize, frames: &batch.Batch) -> u64 {
+pub fn measure(width: usize, frames: &batch.Batch) -> u64 {
     let pages: u64 = 0
     for step in 0..frames.size() {
         const need = record.parts(frames.slice(step).len(), width)
@@ -220,6 +234,10 @@ Writer : Self {
         self.water.epoch = tally.water.epoch
         self.water.lsn = tally.water.lsn
         self.water.time = tally.water.time
+        self.prior.root = tally.prior.root
+        self.prior.epoch = tally.prior.epoch
+        self.prior.lsn = tally.prior.lsn
+        self.prior.time = tally.prior.time
         self.cursor += pages
         self.rounds += 1
         self.records += tally.applied
@@ -264,6 +282,12 @@ Writer : Self {
             Option.none => batch.reject(segment.Status.fault.raw(), self.water, count)
             Option.some(staged) => self.deliver(log, staged, store)
         }
+    }
+    pub fn back(self: &var Self, item: clock.Water) {
+        self.prior.root = item.root
+        self.prior.epoch = item.epoch
+        self.prior.lsn = item.lsn
+        self.prior.time = item.time
     }
     pub fn push(self: &var Self, log: &var place.Place, item: &packet.Frame, store: &var Store) -> batch.Report {
         switch batch.open().frame(item) {
