@@ -142,22 +142,21 @@ fn parse(raw: &[u8]) -> Head {
     }
 }
 
-pub fn pack(stamp: Stamp, body: &[u8], into: &var [u8]) -> Flaw {
+pub fn wrap(stamp: Stamp, used: usize, into: &var [u8]) -> Flaw {
     const span = into.len()
     early !shape.page(span) => Flaw.size
     const cap = limit(span)
-    early body.len() > cap => Flaw.bound
+    early used > cap => Flaw.bound
     const edge = span - tail
-    const end = header + body.len()
+    const end = header + used
     seal.write(into, Spot.magic.raw(), magic, Width.word.raw())
     seal.write(into, Spot.version.raw(), version, Width.short.raw())
     seal.write(into, Spot.role.raw(), stamp.role.raw().as<u64>(), Width.short.raw())
     seal.write(into, Spot.page.raw(), stamp.page, Width.wide.raw())
     seal.write(into, Spot.epoch.raw(), stamp.epoch, Width.wide.raw())
     seal.write(into, Spot.lsn.raw(), stamp.lsn, Width.wide.raw())
-    seal.write(into, Spot.used.raw(), body.len().as<u64>(), Width.word.raw())
+    seal.write(into, Spot.used.raw(), used.as<u64>(), Width.word.raw())
     seal.write(into, Spot.span.raw(), span.as<u64>(), Width.word.raw())
-    (&var into[header..end]).copy(body)
     for index in end..edge {
         into[index] = blank
     }
@@ -166,6 +165,15 @@ pub fn pack(stamp: Stamp, body: &[u8], into: &var [u8]) -> Flaw {
     seal.write(into, Spot.twin.raw(), sum.twin, Width.wide.raw())
     seal.write(into, edge, sum.main ^ sum.twin, Width.wide.raw())
     Flaw.none
+}
+
+pub fn pack(stamp: Stamp, body: &[u8], into: &var [u8]) -> Flaw {
+    const span = into.len()
+    early !shape.page(span) => Flaw.size
+    early body.len() > limit(span) => Flaw.bound
+    const end = header + body.len()
+    (&var into[header..end]).copy(body)
+    wrap(stamp, body.len(), into)
 }
 
 pub fn unpack(raw: &[u8], expect: u64, out: &var Head) -> Flaw {

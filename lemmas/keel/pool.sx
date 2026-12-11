@@ -13,7 +13,6 @@ pub struct Pool {
     pub form: shape.Shape
     deck: slot.Deck
     arena: List<u8>
-    scratch: List<u8>
     pub tally: slot.Tally
 }
 
@@ -24,7 +23,6 @@ pub fn open(disk: &place.Place, limit: usize) -> Option<Pool> {
         form: spec,
         deck: slot.deck(limit),
         arena: List.filled(limit * spec.page, blank),
-        scratch: List.filled(spec.page, blank),
         tally: slot.Tally { hits: 0, misses: 0, reads: 0, writes: 0, swaps: 0 },
     })
 }
@@ -52,10 +50,10 @@ Pool : Self {
         const used = self.deck.table.used[index]
         const from = index * span
         const stamp = self.deck.stamp(index)
-        const flaw = page.pack(stamp, &self.arena[from..from + used], &var self.scratch)
+        const flaw = page.wrap(stamp, used, &var self.arena[from..from + span])
         early flaw != page.Flaw.none => slot.fail(flaw)
         const offset = self.deck.table.page[index].as<usize>() * span
-        const fault = disk.write(offset, &self.scratch)
+        const fault = disk.write(offset, &self.arena[from..from + span])
         early fault != shape.Fault.none => slot.lift(fault)
         self.tally.writes += 1
         slot.Status.none
@@ -90,19 +88,19 @@ Pool : Self {
             Option.none => {
                 const chosen = self.pick(disk)
                 early chosen.status != slot.Status.none => chosen.status
+                const spot = chosen.index
                 const span = self.form.page
+                const base = spot * span
+                const live = self.deck.table.state[spot] != slot.empty
+                self.tally.swaps += note(live)
+                self.deck.wipe(spot)
                 const offset = key.as<usize>() * span
-                const fault = disk.read(offset, &var self.scratch)
+                const fault = disk.read(offset, &var self.arena[base..base + span])
                 early fault != shape.Fault.none => slot.lift(fault)
                 self.tally.reads += 1
                 let head = slot.zero(span)
-                const flaw = page.unpack(&self.scratch, key, &var head)
+                const flaw = page.unpack(&self.arena[base..base + span], key, &var head)
                 early flaw != page.Flaw.none => slot.fail(flaw)
-                const spot = chosen.index
-                const base = spot * span
-                const stop = page.header + head.used
-                self.tally.swaps += note(self.deck.table.state[spot] != slot.empty)
-                (&var self.arena[base..base + head.used]).copy(&self.scratch[page.header..stop])
                 self.deck.set(spot, head, slot.clean)
                 self.tally.misses += 1
                 slot.Status.none
@@ -156,6 +154,17 @@ Pool : Self {
             Option.some(index) => Option.some(self.deck.view(index, self.form.page))
         }
     }
+    pub fn slice(self: &Self, key: u64) -> &[u8] {
+        switch self.deck.at(key) {
+            Option.none => &self.arena[..0]
+            Option.some(index) => {
+                early self.deck.table.pin[index] == 0 => &self.arena[..0]
+                const used = self.deck.table.used[index]
+                const base = index * self.form.page + page.header
+                &self.arena[base..base + used]
+            }
+        }
+    }
     pub fn read(self: &Self, key: u64, into: &var [u8]) -> slot.Status {
         switch self.deck.at(key) {
             Option.none => slot.Status.miss
@@ -163,7 +172,7 @@ Pool : Self {
                 early self.deck.table.pin[index] == 0 => slot.Status.idle
                 const used = self.deck.table.used[index]
                 early into.len() < used => slot.Status.bound
-                const base = index * self.form.page
+                const base = index * self.form.page + page.header
                 (&var into[..used]).copy(&self.arena[base..base + used])
                 slot.Status.none
             }
@@ -175,7 +184,7 @@ Pool : Self {
             Option.some(index) => {
                 early self.deck.table.pin[index] == 0 => slot.Status.idle
                 early data.len() > page.limit(self.form.page) => slot.Status.bound
-                const base = index * self.form.page
+                const base = index * self.form.page + page.header
                 (&var self.arena[base..base + data.len()]).copy(data)
                 self.deck.save(index, data.len())
                 slot.Status.none

@@ -1,20 +1,18 @@
-import keel.{place, pool, seal}
+import keel.{page, place, pool, seal}
 import keel.root.meta
 import keel.space.epoch
 import keel.tree.{frame, leaf, order}
 
-fn next(path: &[u64], index: usize) -> u64 {
-    const count = path[frame.Lane.note.raw()].as<usize>()
+const zero: u64 = 0
+
+fn next(pages: &[u64], count: usize, index: usize) -> u64 {
     early index + 1 >= count => meta.none
-    path[frame.Lane.pile.raw() + index + 1]
+    pages[index + 1]
 }
 
-fn fill(hold: &var [u8], memo: &[u8], path: &[u64], index: usize) {
-    const take = seal.read(hold, 8, 4).as<usize>()
-    const room = order.room(path[frame.Lane.width.raw()].as<usize>())
-    const from = order.Desk.data.raw() + index * room
-    early take == 0
-    (&var hold[16..16 + take]).copy(&memo[from..from + take])
+fn fill(hold: &var [u8], data: &[u8]) {
+    early data.len() == 0
+    (&var hold[16..16 + data.len()]).copy(data)
 }
 
 fn guard(tone: u64, flag: bool, code: u64) -> u64 {
@@ -23,30 +21,9 @@ fn guard(tone: u64, flag: bool, code: u64) -> u64 {
     order.Tone.pass.raw()
 }
 
-fn pour(memo: &var [u8], hold: &[u8], from: usize, size: usize) {
-    early size == 0
-    (&var memo[from..from + size]).copy(&hold[16..16 + size])
-}
-
-fn shift(index: usize, span: bool) -> usize {
-    early span => index + 1
-    index
-}
-
-fn pick(path: &[u64], span: bool) -> u64 {
-    const table: [usize; 4] = [
-        frame.Lane.head.raw(),
-        frame.Lane.room.raw(),
-        frame.Lane.link.raw(),
-        frame.Lane.stem.raw(),
-    ]
-    const base = path[frame.Lane.side.raw()].as<usize>() * 2
-    path[table[shift(base, span)]]
-}
-
-fn bytes(size: u64, side: u64) -> usize {
-    early side == 1 => 0
-    size.as<usize>()
+fn pour(into: &var [u8], hold: &[u8]) {
+    early into.len() == 0
+    into.copy(&hold[16..16 + into.len()])
 }
 
 fn sink(page: u64, clock: &var epoch.Epoch, scrap: bool) -> u64 {
@@ -55,17 +32,16 @@ fn sink(page: u64, clock: &var epoch.Epoch, scrap: bool) -> u64 {
 }
 
 pub fn run(bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool, clock: &var epoch.Epoch) -> u64 {
-    const mode = bin.path[frame.Lane.side.raw()]
+    const mode = bin.stage.pair.side
     early mode > 2 => order.Tone.fault.raw()
-    const width = bin.path[frame.Lane.width.raw()].as<usize>()
+    const width = bin.width()
     const room = order.room(width)
-    const length = bin.path[frame.Lane.room.raw()].as<usize>()
+    const length = bin.stage.item.size
     early room == 0 => order.Tone.fault.raw()
-    early mode == 2 && length == 0 => order.Tone.deny.raw()
-    early mode == 2 && length > order.value(width) => order.Tone.deny.raw()
+    early mode == 2 && (length == 0 || length > order.value(width)) => order.Tone.deny.raw()
     const count = order.pick(mode == 2, ((length + room - 1) / room).as<u64>(), 0).as<usize>()
     early mode == 2 && count > order.Desk.hop.raw() => order.Tone.deny.raw()
-    bin.path[frame.Lane.note.raw()] = order.pick(mode == 2, count.as<u64>(), bin.path[frame.Lane.note.raw()])
+    let pages = List.filled(order.Desk.hop.raw(), zero)
     let tone = order.Tone.pass.raw()
     let index: usize = 0
     loop {
@@ -76,7 +52,7 @@ pub fn run(bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool, cl
         }
         tone = guard(tone, key == meta.none, order.Tone.full.raw())
         early tone != order.Tone.pass.raw() => continue
-        bin.path[frame.Lane.pile.raw() + index] = key
+        pages[index] = key
         index += 1
     }
     early mode == 2 && tone != order.Tone.pass.raw() => tone
@@ -86,52 +62,50 @@ pub fn run(bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool, cl
         const from = step * room
         const take = order.least(room, length - from)
         leaf.wipe(&var bin.hold)
-        seal.write(&var bin.hold, 0, next(&bin.path, step), 8)
+        seal.write(&var bin.hold, 0, next(&pages, count, step), 8)
         seal.write(&var bin.hold, 8, take.as<u64>(), 4)
         seal.write(&var bin.hold, 12, 0, 4)
-        fill(&var bin.hold, &bin.memo, &bin.path, step)
-        bin.path[frame.Lane.kind.raw()] = frame.spill()
-        bin.path[frame.Lane.pick.raw()] = 2
-        bin.path[frame.Lane.used.raw()] = (16 + take).as<u64>()
-        const key = bin.path[frame.Lane.pile.raw() + step]
-        tone = guard(tone, bin.store(disk, ring, key) != order.Tone.pass.raw(), order.Tone.lost.raw())
+        fill(&var bin.hold, &bin.stage.deck.data[from..from + take])
+        const stamp = page.Stamp { role: page.Role.spill, page: pages[step], epoch: bin.stage.item.age, lsn: bin.stage.item.age }
+        tone = guard(tone, frame.put(stamp, &bin.hold[..16 + take], disk, ring) != order.Tone.pass.raw(), order.Tone.lost.raw())
         early tone != order.Tone.pass.raw() => continue
         step += 1
     }
-    bin.path[frame.Lane.head.raw()] = order.pick(mode == 2, bin.path[frame.Lane.pile.raw()], bin.path[frame.Lane.head.raw()])
+    bin.stage.item.head = order.pick(mode == 2, pages[0], bin.stage.item.head)
     early mode == 2 => tone
-    let page = pick(&bin.path, false)
-    const total = pick(&bin.path, true)
-    early page < meta.slots || page == meta.none => order.Tone.fault.raw()
+    const scrap = mode == 1
+    let current = order.pick(scrap, bin.stage.pair.prior, bin.stage.item.head)
+    const total = order.pick(scrap, bin.stage.pair.mate, length.as<u64>())
+    early current < meta.slots || current == meta.none => order.Tone.fault.raw()
     early total == 0 || total > order.value(width).as<u64>() => order.Tone.fault.raw()
     let left = total
     let hop: usize = 0
     tone = order.Tone.pass.raw()
     loop {
-        early tone != order.Tone.pass.raw() || page == meta.none => break
-        tone = guard(tone, hop >= order.Desk.hop.raw() || page < meta.slots, order.Tone.fault.raw())
+        early tone != order.Tone.pass.raw() || current == meta.none => break
+        tone = guard(tone, hop >= order.Desk.hop.raw() || current < meta.slots, order.Tone.fault.raw())
         early tone != order.Tone.pass.raw() => continue
-        const view = frame.load(ring, disk, page, &var bin.hold)
+        const view = frame.load(ring, disk, current, &var bin.hold)
         tone = guard(tone, view.tone != order.Tone.pass.raw(), view.tone)
         early tone != order.Tone.pass.raw() => continue
         tone = guard(tone, view.role != frame.spill() || view.used < 16, order.Tone.fault.raw())
         early tone != order.Tone.pass.raw() => continue
         const size = seal.read(&bin.hold, 8, 4)
-        const zero = seal.read(&bin.hold, 12, 4)
+        const pad = seal.read(&bin.hold, 12, 4)
         const wide = size == 0 || size > room.as<u64>() || size + 16 != view.used
-        tone = guard(tone, size > left || wide || zero != 0, order.Tone.fault.raw())
+        tone = guard(tone, size > left || wide || pad != 0, order.Tone.fault.raw())
         early tone != order.Tone.pass.raw() => continue
-        const drop = sink(page, clock, mode == 1)
+        const drop = sink(current, clock, scrap)
         tone = guard(tone, drop != order.Tone.pass.raw(), order.Tone.fault.raw())
         early tone != order.Tone.pass.raw() => continue
-        const from = order.Desk.data.raw() + (total - left).as<usize>()
-        const copy = bytes(size, mode)
-        pour(&var bin.memo, &bin.hold, from, copy)
+        const from = (total - left).as<usize>()
+        const copy = frame.choose(scrap, 0, size.as<usize>())
+        pour(&var bin.stage.deck.data[from..from + copy], &bin.hold)
         left = left - size
-        page = seal.read(&bin.hold, 0, 8)
+        current = seal.read(&bin.hold, 0, 8)
         hop += 1
     }
     early tone != order.Tone.pass.raw() => tone
-    early page != meta.none || left != 0 => order.Tone.fault.raw()
+    early current != meta.none || left != 0 => order.Tone.fault.raw()
     order.Tone.pass.raw()
 }

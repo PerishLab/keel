@@ -13,39 +13,37 @@ Peek : Self {
     fn inline(self: &Self, bin: &var frame.Bin) -> u64 {
         const spot = leaf.Spot { index: self.index }
         const total = spot.total(&bin.body)
-        const size = spot.pour(&bin.body, &var bin.memo[order.Desk.data.raw()..])
-        bin.path[frame.Lane.room.raw()] = size.as<u64>()
+        const size = spot.pour(&bin.body, &var bin.stage.deck.data)
+        bin.stage.item.size = size
         early total != size.as<u64>() => order.Tone.fault.raw()
         order.Tone.pass.raw()
     }
 }
 
 fn land(page: u64, bin: &var frame.Bin, seek: leaf.Seek, depth: usize) -> u64 {
-    const node = frame.Lane.node.raw() + depth
-    bin.path[node] = order.pack(page, seek.index)
-    bin.path[frame.Lane.depth.raw()] = depth.as<u64>()
-    bin.path[frame.Lane.found.raw()] = seek.found
-    bin.path[frame.Lane.mark.raw()] = seek.index
+    bin.trace.put(depth, frame.Step { page, slot: seek.index })
+    bin.trace.depth = depth
+    bin.trace.found = seek.found.as<u8>()
     order.Tone.pass.raw()
 }
 
 fn probe(page: u64, bin: &var frame.Bin, size: usize, depth: usize) -> u64 {
     early leaf.check(&bin.body) != order.Tone.pass.raw() => order.Tone.fault.raw()
-    const seek = leaf.find(&bin.body, &bin.memo[..size])
+    const seek = leaf.find(&bin.body, &bin.stage.deck.key[..size])
     land(page, bin, seek, depth)
 }
 
 fn route(kind: u64, bin: &var frame.Bin, page: u64, depth: u64) -> u64 {
-    const size = bin.path[frame.Lane.count.raw()].as<usize>()
+    const size = bin.stage.item.span
     early kind == frame.leaf() => probe(page, bin, size, depth.as<usize>())
     early kind != frame.branch() => order.Tone.fault.raw()
     early branch.check(&bin.body) != order.Tone.pass.raw() => order.Tone.fault.raw()
-    const child = branch.find(&bin.body, &bin.memo[..size])
+    const child = branch.find(&bin.body, &bin.stage.deck.key[..size])
     const spot = branch.Spot { index: child.as<usize>() }
     const next = spot.child(&bin.body)
     early next < meta.slots || next == meta.none => order.Tone.fault.raw()
-    bin.path[frame.Lane.node.raw() + depth.as<usize>()] = order.pack(page, child)
-    bin.path[frame.Lane.cover.raw()] = next
+    bin.trace.put(depth.as<usize>(), frame.Step { page, slot: child })
+    bin.trace.next = next
     order.Tone.pass.raw()
 }
 
@@ -67,7 +65,7 @@ pub fn descend(ring: &var pool.Pool, disk: &var place.Place, bin: &var frame.Bin
         kind = view.role
         tone = route(kind, bin, page, depth)
         early kind == frame.leaf() => break
-        page = bin.path[frame.Lane.cover.raw()]
+        page = bin.trace.next
         depth += 1
     }
     early tone != order.Tone.pass.raw() => tone
@@ -77,11 +75,11 @@ pub fn descend(ring: &var pool.Pool, disk: &var place.Place, bin: &var frame.Bin
 
 pub fn bind(plan: &split.Plan, bin: &var frame.Bin, key: &[u8], value: &[u8]) -> u64 {
     early plan.till < plan.from => order.Tone.fault.raw()
-    bin.arm(bin.path[frame.Lane.verb.raw()], key, value)
+    bin.arm(bin.stage.item.verb, key, value)
 }
 
 pub fn run(bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool, clock: &var epoch.Epoch) -> u64 {
-    const verb = bin.path[frame.Lane.verb.raw()]
+    const verb = bin.stage.item.verb
     early verb > 2 => order.Tone.fault.raw()
     early verb == 1 && bin.root == meta.none => climb.apply(bin, disk, ring, clock)
     early bin.root == meta.none => order.Tone.miss.raw()
@@ -90,12 +88,12 @@ pub fn run(bin: &var frame.Bin, disk: &var place.Place, ring: &var pool.Pool, cl
     early verb != 0 && tone != order.Tone.pass.raw() => tone
     early verb != 0 => climb.apply(bin, disk, ring, clock)
     early tone != order.Tone.pass.raw() => tone
-    early bin.path[frame.Lane.found.raw()] == 0 => order.Tone.miss.raw()
-    const peek = Peek { index: bin.path[frame.Lane.mark.raw()].as<usize>() }
+    early bin.trace.found == 0 => order.Tone.miss.raw()
+    const peek = Peek { index: bin.trace.slots[bin.trace.depth].as<usize>() }
     const spot = leaf.Spot { index: peek.index }
     early spot.mode(&bin.body) == 0 => peek.inline(bin)
-    bin.path[frame.Lane.head.raw()] = spot.head(&bin.body)
-    bin.path[frame.Lane.room.raw()] = spot.total(&bin.body)
-    bin.path[frame.Lane.side.raw()] = 0
+    bin.stage.item.head = spot.head(&bin.body)
+    bin.stage.item.size = spot.total(&bin.body).as<usize>()
+    bin.stage.pair.side = 0
     chain.run(bin, disk, ring, clock)
 }
