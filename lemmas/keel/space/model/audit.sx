@@ -1,0 +1,233 @@
+import keel.root.engine.kernel
+import keel.root.journal.writer
+import keel.root.view.{cursor, snapshot}
+import keel.space.epoch
+import keel.space.model.{field, index, key, link, record, schema}
+import keel.tree.order
+
+enum Size: usize {
+    short = 2
+    lead = 3
+    pair = 4
+    wide = 5
+}
+
+Size : Copy {}
+
+pub struct Report {
+    pub status: u8
+    pub rows: usize
+    pub unique: usize
+    pub indexes: usize
+    pub links: usize
+}
+
+Report : Copy {}
+
+struct Entry {
+    table: u16
+    primary: List<u8>
+    row: record.Record
+}
+
+struct Probe {
+    report: Report
+    raw: List<u8>
+    value: List<u8>
+    size: usize
+}
+
+fn empty(status: u8) -> Report {
+    Report { status, rows: 0, unique: 0, indexes: 0, links: 0 }
+}
+
+fn broken() -> Report {
+    empty(field.Status.corrupt.raw())
+}
+
+fn match(item: schema.Index, raw: &[u8], found: &record.Record, model: &schema.Schema) -> bool {
+    switch found.key(model, item.table) {
+        Option.none => false
+        Option.some(bytes) => switch index.project(item, model, found, &bytes) {
+            Option.none => false
+            Option.some(built) => order.rank(&built, raw) == 0
+        }
+    }
+}
+
+fn valid(edge: schema.Link, raw: &[u8], found: &record.Record, model: &schema.Schema) -> bool {
+    switch found.key(model, edge.source) {
+        Option.none => false
+        Option.some(bytes) => {
+            const out = link.extract(edge, model, found, &bytes)
+            out.state == link.State.active.raw() && order.rank(&out.edge, raw) == 0
+        }
+    }
+}
+
+Entry : Self {
+    fn expect(self: &Self, target: &[u8], snap: &snapshot.Snapshot, store: &var writer.Store) -> bool {
+        const got = snap.get(target, &var store.ring, &var store.disk)
+        early got.tone != order.Tone.pass.raw() => false
+        order.rank(got.slice(), &self.primary) == 0
+    }
+    fn key(self: &Self, spot: usize, model: &schema.Schema) -> Option<List<u8>> {
+        const item = model.entry(spot)?
+        early item.table != self.table => Option.some(field.empty())
+        index.project(item, model, &self.row, &self.primary)
+    }
+    fn indexes(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> bool {
+        for spot in 0..model.stats().indexes {
+            const good = switch self.key(spot, model) {
+                Option.none => false
+                Option.some(raw) => raw.len() == 1 || self.expect(&raw, snap, store)
+            }
+            early !good => false
+        }
+        true
+    }
+    fn out(self: &Self, spot: usize, model: &schema.Schema) -> Option<link.Out> {
+        const edge = model.edge(spot)?
+        early edge.source != self.table => Option.some(link.Out { state: link.State.empty.raw(), target: 0, row: field.empty(), edge: field.empty() })
+        Option.some(link.extract(edge, model, &self.row, &self.primary))
+    }
+    fn check(self: &Self, out: &link.Out, snap: &snapshot.Snapshot, store: &var writer.Store) -> bool {
+        early out.state == link.State.empty.raw() => true
+        early out.state != link.State.active.raw() => false
+        snap.get(&out.row, &var store.ring, &var store.disk).tone == order.Tone.pass.raw() && self.expect(&out.edge, snap, store)
+    }
+    fn links(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> bool {
+        for spot in 0..model.stats().links {
+            const good = switch self.out(spot, model) {
+                Option.none => false
+                Option.some(out) => self.check(&out, snap, store)
+            }
+            early !good => false
+        }
+        true
+    }
+}
+
+Probe : Self {
+    fn same(self: &Self, table: u16, item: &record.Record, model: &schema.Schema) -> bool {
+        const primary = &self.raw[Size.lead.raw()..]
+        switch item.key(model, table) {
+            Option.none => false
+            Option.some(bytes) => order.rank(&bytes, primary) == 0
+        }
+    }
+    fn body(self: &Self) -> &[u8] {
+        &self.value[..self.size]
+    }
+    fn row(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+        early self.raw.len() <= Size.lead.raw() => broken()
+        const table = key.read(&self.raw, 1, Size.short.raw()).as<u16>()
+        const primary = &self.raw[Size.lead.raw()..]
+        switch record.unpack(model, table, self.body()) {
+            Option.none => broken()
+            Option.some(item) => {
+                const good = self.same(table, &item, model)
+                const entry = Entry { table, primary: field.copy(primary), row: item }
+                early !good || !entry.indexes(model, snap, store) || !entry.links(model, snap, store) => broken()
+                Report { rows: self.report.rows + 1, ..self.report }
+            }
+        }
+    }
+    fn mark(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+        const primary = self.body()
+        early self.raw.len() <= Size.wide.raw() || primary.len() == 0 => broken()
+        const tag = key.Tag { table: key.read(&self.raw, 1, Size.short.raw()).as<u16>(), code: key.read(&self.raw, Size.lead.raw(), Size.short.raw()).as<u16>() }
+        const want = self.raw[0] == key.Space.unique.raw()
+        const item = switch model.find(tag) {
+            Option.none => schema.Index { table: 0, code: 0, unique: false, start: 0, count: 0 }
+            Option.some(found) => found
+        }
+        early item.table == 0 || item.unique != want => broken()
+        const base = key.row(tag.table, primary)
+        const got = snap.get(&base, &var store.ring, &var store.disk)
+        early got.tone != order.Tone.pass.raw() => broken()
+        const good = switch record.unpack(model, tag.table, got.slice()) {
+            Option.none => false
+            Option.some(found) => match(item, &self.raw, &found, model)
+        }
+        early !good => broken()
+        early want => Report { unique: self.report.unique + 1, ..self.report }
+        Report { indexes: self.report.indexes + 1, ..self.report }
+    }
+    fn wire(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+        const primary = self.body()
+        const floor = Size.lead.raw() + Size.pair.raw() + primary.len()
+        early primary.len() == 0 || self.raw.len() <= floor => broken()
+        const cut = self.raw.len() - primary.len()
+        early order.rank(&self.raw[cut..], primary) != 0 => broken()
+        const target = key.read(&self.raw, 1, Size.short.raw()).as<u16>()
+        const code = key.read(&self.raw, cut - Size.pair.raw(), Size.short.raw()).as<u16>()
+        const source = key.read(&self.raw, cut - Size.short.raw(), Size.short.raw()).as<u16>()
+        const goal = key.row(target, &self.raw[Size.lead.raw()..cut - Size.pair.raw()])
+        early snap.get(&goal, &var store.ring, &var store.disk).tone != order.Tone.pass.raw() => broken()
+        const edge = switch model.route(code) {
+            Option.none => schema.Link { code: 0, source: 0, target: 0, start: 0, count: 0 }
+            Option.some(found) => found
+        }
+        early edge.code == 0 || edge.source != source || edge.target != target => broken()
+        const owner = key.row(source, primary)
+        const got = snap.get(&owner, &var store.ring, &var store.disk)
+        early got.tone != order.Tone.pass.raw() => broken()
+        const good = switch record.unpack(model, source, got.slice()) {
+            Option.none => false
+            Option.some(found) => valid(edge, &self.raw, &found, model)
+        }
+        early !good => broken()
+        Report { links: self.report.links + 1, ..self.report }
+    }
+    fn step(self: &Self, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+        early self.raw.len() == 0 => broken()
+        const tag = self.raw[0]
+        early tag == key.Space.row.raw() => self.row(model, snap, store)
+        early tag == key.Space.unique.raw() || tag == key.Space.index.raw() => self.mark(model, snap, store)
+        early tag == key.Space.link.raw() => self.wire(model, snap, store)
+        broken()
+    }
+}
+
+fn drain(scan: &var cursor.Cursor, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+    let report = empty(field.Status.none.raw())
+    let tone = scan.first(&var store.ring, &var store.disk)
+    loop {
+        early tone != order.Tone.pass.raw() => break
+        const body = scan.value()
+        const probe = Probe { report, raw: field.copy(scan.key()), value: field.copy(body), size: body.len() }
+        report = probe.step(model, snap, store)
+        early report.status != field.Status.none.raw() => break
+        tone = scan.next(&var store.ring, &var store.disk)
+    }
+    early report.status != field.Status.none.raw() => report
+    early tone != order.Tone.miss.raw() => empty(field.Status.fault.raw())
+    report
+}
+
+fn walk(strict: bool, model: &schema.Schema, snap: &snapshot.Snapshot, store: &var writer.Store) -> Report {
+    early strict && !snap.active() => empty(field.Status.fault.raw())
+    switch cursor.full(snap) {
+        Option.none => empty(field.Status.fault.raw())
+        Option.some(opened) => {
+            let scan = opened
+            drain(&var scan, model, snap, store)
+        }
+    }
+}
+
+pub fn check(strict: bool, model: &schema.Schema, engine: &var kernel.Engine) -> Report {
+    early !model.valid() => empty(field.Status.shape.raw())
+    switch engine.snapshot() {
+        Option.none => empty(field.Status.fault.raw())
+        Option.some(opened) => {
+            let snap = opened
+            const out = walk(strict, model, &snap, &var engine.store)
+            const closed = engine.release(&var snap)
+            early closed != epoch.Status.none => empty(field.Status.fault.raw())
+            early strict && engine.store.ring.pinned() != 0 => empty(field.Status.fault.raw())
+            out
+        }
+    }
+}

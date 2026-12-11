@@ -1,0 +1,129 @@
+import keel.root.journal.writer
+import keel.root.view.{cursor, prefix, snapshot}
+import keel.space.model.{field, index, key, record, schema, tuple}
+import keel.tree.order
+
+const short: usize = 2
+const span: usize = 4
+
+pub enum State: u8 {
+    empty = 0
+    active = 1
+    fault = 2
+}
+
+State : Copy {}
+
+pub struct Out {
+    pub state: u8
+    pub target: u16
+    pub row: List<u8>
+    pub edge: List<u8>
+}
+
+pub struct Owner {
+    pub table: u16
+    pub primary: List<u8>
+    pub row: List<u8>
+}
+
+pub struct Guard {
+    pub status: u8
+    pub check: bool
+    pub size: usize
+    data: List<u8>
+}
+
+fn blank(state: u8, target: u16) -> Out {
+    Out { state, target, row: field.empty(), edge: field.empty() }
+}
+
+fn fail(status: u8) -> Guard {
+    Guard { status, check: false, size: 0, data: field.empty() }
+}
+
+pub fn extract(item: schema.Link, model: &schema.Schema, row: &record.Record, primary: &[u8]) -> Out {
+    const picked = row.project(model, item.start, item.count)
+    switch picked {
+        Option.none => blank(State.fault.raw(), item.target)
+        Option.some(values) => build(item, model, &values, primary)
+    }
+}
+
+fn absent(spot: usize, values: &tuple.Tuple) -> bool {
+    switch values.at(spot) {
+        Option.none => true
+        Option.some(item) => item.absent()
+    }
+}
+
+fn build(item: schema.Link, model: &schema.Schema, values: &tuple.Tuple, primary: &[u8]) -> Out {
+    let empty: usize = 0
+    for spot in 0..values.size() {
+        empty += order.pick(absent(spot, values), 1, 0).as<usize>()
+    }
+    early empty == values.size() => blank(State.empty.raw(), item.target)
+    early empty > 0 => blank(State.fault.raw(), item.target)
+    switch record.encode(model, item.target, values) {
+        Option.none => blank(State.fault.raw(), item.target)
+        Option.some(goal) => {
+            const base = key.target(item.target, &goal)
+            const tag = key.Tag { table: item.source, code: item.code }
+            Out { state: State.active.raw(), target: item.target, row: key.row(item.target, &goal), edge: tag.edge(&base, primary) }
+        }
+    }
+}
+
+fn external(raw: &[u8], head: usize, owner: &Owner) -> bool {
+    early raw.len() < head + span => true
+    const source = key.read(raw, head + short, short).as<u16>()
+    const peer = &raw[head + span..]
+    source != owner.table || order.rank(peer, &owner.primary) != 0
+}
+
+Owner : Self {
+    pub fn blocked(self: &Self, snap: &snapshot.Snapshot, store: &var writer.Store) -> u8 {
+        const base = key.target(self.table, &self.primary)
+        switch cursor.open(snap, prefix.from(&base)) {
+            Option.none => field.Status.fault.raw()
+            Option.some(opened) => self.walk(opened, base.len(), store)
+        }
+    }
+    fn walk(self: &Self, opened: cursor.Cursor, head: usize, store: &var writer.Store) -> u8 {
+        let scan = opened
+        let tone = scan.first(&var store.ring, &var store.disk)
+        let locked = false
+        loop {
+            early tone != order.Tone.pass.raw() => break
+            locked = external(scan.key(), head, self)
+            early locked => break
+            tone = scan.next(&var store.ring, &var store.disk)
+        }
+        early locked => field.Status.locked.raw()
+        early tone != order.Tone.miss.raw() => field.Status.fault.raw()
+        field.Status.none.raw()
+    }
+}
+
+Out : Self {
+    pub fn verify(self: &Self, owner: &Owner, snap: &snapshot.Snapshot, store: &var writer.Store) -> Guard {
+        early self.state == State.empty.raw() => fail(field.Status.none.raw())
+        early self.state != State.active.raw() => fail(field.Status.blank.raw())
+        early order.rank(&self.row, &owner.row) == 0 => fail(field.Status.none.raw())
+        const got = snap.get(&self.row, &var store.ring, &var store.disk)
+        early got.tone == order.Tone.miss.raw() => fail(field.Status.orphan.raw())
+        early got.tone != order.Tone.pass.raw() => fail(field.Status.fault.raw())
+        const slice = got.slice()
+        Guard { status: field.Status.none.raw(), check: true, size: slice.len(), data: field.copy(slice) }
+    }
+}
+
+Guard : Self {
+    pub fn apply(self: &Self, plan: index.Plan, out: &Out, primary: &[u8]) -> index.Plan {
+        early !plan.good() => plan
+        early self.status != field.Status.none.raw() => index.fail(self.status)
+        early out.state == State.empty.raw() => plan
+        early !self.check => plan.put(&out.edge, primary)
+        plan.equal(&out.row, &self.data[..self.size]).put(&out.edge, primary)
+    }
+}

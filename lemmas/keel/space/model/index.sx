@@ -1,0 +1,97 @@
+import keel.root.command.entry
+import keel.root.journal.writer
+import keel.root.view.snapshot
+import keel.space.model.{field, key, record, schema, tuple}
+import keel.tree.order
+
+pub struct Plan {
+    pub status: u8
+    pub batch: entry.Batch
+}
+
+pub fn ready() -> Plan {
+    Plan { status: field.Status.none.raw(), batch: entry.open() }
+}
+
+pub fn fail(status: u8) -> Plan {
+    Plan { status, batch: entry.open() }
+}
+
+pub fn project(item: schema.Index, model: &schema.Schema, row: &record.Record, primary: &[u8]) -> Option<List<u8>> {
+    const columns = row.project(model, item.start, item.count)?
+    const bytes = tuple.encode(&columns)?
+    const tag = key.Tag { table: item.table, code: item.code }
+    early item.unique => Option.some(tag.unique(&bytes))
+    Option.some(tag.index(&bytes, primary))
+}
+
+pub fn prefix(item: schema.Index, model: &schema.Schema, columns: &tuple.Tuple) -> Option<List<u8>> {
+    early columns.size() == 0 || columns.size() > item.count => Option.none
+    for offset in 0..columns.size() {
+        const spec = model.column(item.table, model.slot(item.start + offset))?
+        const value = columns.at(offset)?
+        early spec.check(&value) != field.Status.none.raw() => Option.none
+    }
+    tuple.encode(columns)
+}
+
+pub fn probe(raw: &[u8], snap: &snapshot.Snapshot, store: &var writer.Store) -> u8 {
+    const got = snap.get(raw, &var store.ring, &var store.disk)
+    early got.tone == order.Tone.miss.raw() => field.Status.none.raw()
+    early got.tone == order.Tone.pass.raw() => field.Status.unique.raw()
+    field.Status.fault.raw()
+}
+
+fn clone(list: &entry.Batch) -> Option<entry.Batch> {
+    let out = entry.open()
+    for spot in 0..list.size() {
+        out = out.push(list.kind(spot), list.key(spot), list.value(spot))?
+    }
+    Option.some(out)
+}
+
+fn finish(next: Option<entry.Batch>) -> Plan {
+    switch next {
+        Option.none => fail(field.Status.bound.raw())
+        Option.some(batch) => Plan { status: field.Status.none.raw(), batch }
+    }
+}
+
+Plan : Self {
+    pub fn good(self: &Self) -> bool {
+        self.status == field.Status.none.raw()
+    }
+    pub fn put(self: &Self, raw: &[u8], body: &[u8]) -> Plan {
+        early !self.good() => fail(self.status)
+        switch clone(&self.batch) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(copied) => finish(copied.push(entry.Kind.put.raw(), raw, body))
+        }
+    }
+    pub fn equal(self: &Self, raw: &[u8], body: &[u8]) -> Plan {
+        early !self.good() => fail(self.status)
+        switch clone(&self.batch) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(copied) => finish(copied.push(entry.Kind.equal.raw(), raw, body))
+        }
+    }
+    pub fn miss(self: &Self, raw: &[u8]) -> Plan {
+        early !self.good() => fail(self.status)
+        switch clone(&self.batch) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(copied) => finish(copied.absent(raw))
+        }
+    }
+    pub fn drop(self: &Self, raw: &[u8]) -> Plan {
+        early !self.good() => fail(self.status)
+        switch clone(&self.batch) {
+            Option.none => fail(field.Status.bound.raw())
+            Option.some(copied) => finish(copied.erase(raw))
+        }
+    }
+    pub fn attach(self: &Self, item: schema.Index, raw: &[u8], primary: &[u8]) -> Plan {
+        early !self.good() => fail(self.status)
+        early !item.unique => self.put(raw, primary)
+        self.miss(raw).put(raw, primary)
+    }
+}

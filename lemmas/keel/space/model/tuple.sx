@@ -1,0 +1,290 @@
+import keel.space.model.{field, key}
+import keel.tree.order
+
+pub const limit: usize = 64
+const blank: u8 = 0
+const some: u8 = 1
+const escape: u8 = 0xff
+
+enum Unit: usize {
+    short = 2
+    stride = 4
+    word = 8
+    floor = 64
+}
+
+Unit : Copy {}
+
+enum Lane: usize {
+    kind = 0
+    word = 1
+    offset = 2
+    size = 3
+}
+
+Lane : Copy {}
+
+pub struct Step {
+    pub value: field.Value
+    pub next: usize
+}
+
+pub struct Tuple {
+    count: usize
+    used: usize
+    meta: List<u64>
+    bytes: List<u8>
+}
+
+pub fn open() -> Tuple {
+    const zero: u64 = 0
+    Tuple { count: 0, used: 0, meta: List.filled(Unit.word.raw() * Unit.stride.raw(), zero), bytes: List.filled(Unit.floor.raw(), blank) }
+}
+
+fn escaped(raw: &[u8]) -> usize {
+    let extra: usize = 0
+    for index in 0..raw.len() {
+        extra += order.pick(raw[index] == blank, 1, 0).as<usize>()
+    }
+    raw.len() + extra + Unit.short.raw()
+}
+
+fn measure(item: &field.Value) -> Option<usize> {
+    early item.kind == 0 => Option.some(1)
+    early item.kind == field.Kind.flag.raw() && item.word > 1 => Option.none
+    early item.kind == field.Kind.flag.raw() => Option.some(Unit.short.raw())
+    early item.kind <= field.Kind.code.raw() => Option.some(1 + Unit.word.raw())
+    early item.kind == field.Kind.fixed.raw() && (item.size == 0 || item.size > field.limit) => Option.none
+    early item.kind == field.Kind.fixed.raw() => Option.some(1 + item.size)
+    early item.kind == field.Kind.text.raw() && !field.legal(item.slice()) => Option.none
+    early item.kind == field.Kind.text.raw() || item.kind == field.Kind.bytes.raw() => Option.some(1 + escaped(item.slice()))
+    Option.none
+}
+
+struct Point {
+    at: usize
+}
+
+Point : Copy {}
+
+Point : Self {
+    fn put(self: Self, into: &var [u8], octet: u8) -> usize {
+        into[self.at] = octet
+        self.at + 1
+    }
+    fn store(self: Self, into: &var [u8], value: u64) -> usize {
+        key.write(into, self.at, value, Unit.word.raw())
+        self.at + Unit.word.raw()
+    }
+    fn place(self: Self, into: &var [u8], slice: &[u8]) -> usize {
+        key.paste(into, self.at, slice)
+        self.at + slice.len()
+    }
+    fn pack(self: Self, into: &var [u8], slice: &[u8]) -> usize {
+        let cursor = self.at
+        for index in 0..slice.len() {
+            const octet = slice[index]
+            into[cursor] = octet
+            cursor += 1
+            early octet != blank => continue
+            into[cursor] = escape
+            cursor += 1
+        }
+        into[cursor] = blank
+        into[cursor + 1] = blank
+        cursor + Unit.short.raw()
+    }
+    fn emit(self: Self, into: &var [u8], item: &field.Value) -> usize {
+        early item.kind == 0 => self.put(into, blank)
+        into[self.at] = some
+        const next = Point { at: self.at + 1 }
+        early item.kind == field.Kind.flag.raw() => next.put(into, item.word.as<u8>())
+        const word = order.pick(item.kind == field.Kind.signed.raw(), item.word ^ field.sign, item.word)
+        early item.kind <= field.Kind.code.raw() => next.store(into, word)
+        const slice = item.slice()
+        early item.kind == field.Kind.fixed.raw() => next.place(into, slice)
+        next.pack(into, slice)
+    }
+    fn scan(self: Self, raw: &[u8]) -> Option<key.Span> {
+        let at = self.at
+        let used: usize = 0
+        let done = false
+        loop {
+            early at >= raw.len() => break
+            const octet = raw[at]
+            at += 1
+            used += order.pick(octet != blank, 1, 0).as<usize>()
+            early octet != blank => continue
+            early at >= raw.len() => break
+            const next = raw[at]
+            at += 1
+            done = next == blank
+            early done || next != escape => break
+            used += 1
+        }
+        early !done => Option.none
+        Option.some(key.Span { need: at, used })
+    }
+    fn strip(self: Self, raw: &[u8], span: key.Span, kind: u8) -> field.Value {
+        const cap = order.pick(span.used == 0, 1, span.used.as<u64>()).as<usize>()
+        let hold = List.filled(cap, blank)
+        let at = self.at
+        let out: usize = 0
+        loop {
+            early out >= span.used => break
+            const octet = raw[at]
+            hold[out] = octet
+            out += 1
+            at += order.pick(octet == blank, 2, 1).as<usize>()
+        }
+        early kind == field.Kind.text.raw() => field.words(&hold[..span.used])
+        field.raw(&hold[..span.used])
+    }
+    fn numeric(self: Self, raw: &[u8], spec: field.Field) -> Option<Step> {
+        early raw.len() - self.at < Unit.word.raw() => Option.none
+        const word = key.read(raw, self.at, Unit.word.raw())
+        finish(scalar(spec.kind, word), self.at + Unit.word.raw(), spec)
+    }
+}
+
+pub fn encode(items: &Tuple) -> Option<List<u8>> {
+    early items.count == 0 => Option.none
+    let total: usize = 0
+    for index in 0..items.count {
+        const item = items.at(index)?
+        total += measure(&item)?
+    }
+    let out = List.filled(total, blank)
+    let cursor: usize = 0
+    for index in 0..items.count {
+        const item = items.at(index)?
+        cursor = Point { at: cursor }.emit(&var out, &item)
+    }
+    early cursor != total => Option.none
+    Option.some(out)
+}
+
+fn finish(value: field.Value, next: usize, spec: field.Field) -> Option<Step> {
+    early spec.check(&value) != field.Status.none.raw() => Option.none
+    Option.some(Step { value, next })
+}
+
+fn scalar(kind: u8, word: u64) -> field.Value {
+    early kind == field.Kind.whole.raw() => field.whole(word)
+    early kind == field.Kind.signed.raw() => field.signed(field.restore(word))
+    early kind == field.Kind.time.raw() => field.time(word)
+    field.code(word)
+}
+
+pub fn parse(raw: &[u8], at: usize, spec: field.Field) -> Option<Step> {
+    early at >= raw.len() => Option.none
+    const tag = raw[at]
+    early tag == blank => finish(field.null(), at + 1, spec)
+    early tag != some => Option.none
+    const body = Point { at: at + 1 }
+    early spec.kind == field.Kind.flag.raw() && (raw.len() - body.at < 1 || raw[body.at] > 1) => Option.none
+    early spec.kind == field.Kind.flag.raw() => finish(field.flag(raw[body.at] == 1), body.at + 1, spec)
+    early spec.kind <= field.Kind.code.raw() => body.numeric(raw, spec)
+    early spec.kind == field.Kind.fixed.raw() && raw.len() - body.at < spec.width => Option.none
+    early spec.kind == field.Kind.fixed.raw() => finish(field.token(&raw[body.at..body.at + spec.width]), body.at + spec.width, spec)
+    const span = body.scan(raw)?
+    finish(body.strip(raw, span, spec.kind), span.need, spec)
+}
+
+pub fn decode(raw: &[u8], specs: &[field.Field]) -> Option<Tuple> {
+    early specs.len() == 0 => Option.none
+    let out = open()
+    let at: usize = 0
+    for index in 0..specs.len() {
+        const step = parse(raw, at, specs[index])?
+        at = step.next
+        out = out.push(step.value)?
+    }
+    early at != raw.len() => Option.none
+    Option.some(out)
+}
+
+Tuple : Self {
+    pub fn push(self: &Self, item: field.Value) -> Option<Tuple> {
+        early self.count >= limit => Option.none
+        const slice = item.slice()
+        const need = (self.count + 1) * Unit.stride.raw()
+        const total = self.used + slice.len()
+        let meta = key.expand(&self.meta, key.Span { need, used: self.count * Unit.stride.raw() })
+        let bytes = key.widen(&self.bytes, key.Span { need: total, used: self.used })
+        const start = self.used
+        key.paste(&var bytes, start, slice)
+        const slot = self.count * Unit.stride.raw()
+        meta[slot + Lane.kind.raw()] = item.kind.as<u64>()
+        meta[slot + Lane.word.raw()] = item.word
+        meta[slot + Lane.offset.raw()] = start.as<u64>()
+        meta[slot + Lane.size.raw()] = slice.len().as<u64>()
+        Option.some(Tuple { count: self.count + 1, used: total, meta, bytes })
+    }
+    pub fn size(self: &Self) -> usize {
+        self.count
+    }
+    pub fn at(self: &Self, index: usize) -> Option<field.Value> {
+        early index >= self.count => Option.none
+        const slot = index * Unit.stride.raw()
+        const kind = self.meta[slot + Lane.kind.raw()].as<u8>()
+        const word = self.meta[slot + Lane.word.raw()]
+        const start = self.meta[slot + Lane.offset.raw()].as<usize>()
+        const size = self.meta[slot + Lane.size.raw()].as<usize>()
+        const data = &self.bytes[start..start + size]
+        early kind == 0 => Option.some(field.null())
+        early kind == field.Kind.flag.raw() => Option.some(field.flag(word != 0))
+        early kind == field.Kind.whole.raw() => Option.some(field.whole(word))
+        early kind == field.Kind.signed.raw() => Option.some(field.signed(word.as<i64>()))
+        early kind == field.Kind.time.raw() => Option.some(field.time(word))
+        early kind == field.Kind.code.raw() => Option.some(field.code(word))
+        early kind == field.Kind.fixed.raw() => Option.some(field.token(data))
+        early kind == field.Kind.text.raw() => Option.some(field.words(data))
+        Option.some(field.raw(data))
+    }
+    pub fn same(self: &Self, other: &Tuple) -> bool {
+        early self.count != other.count => false
+        for index in 0..self.count {
+            early !equal(self.at(index), other.at(index)) => false
+        }
+        true
+    }
+    pub fn rank(self: &Self, other: &Tuple) -> i64 {
+        const stop = order.least(self.count, other.count)
+        for index in 0..stop {
+            const sign = delta(self.at(index), other.at(index))
+            early sign != 0 => sign
+        }
+        early self.count < other.count => -1
+        early self.count > other.count => 1
+        0
+    }
+}
+
+fn equal(left: Option<field.Value>, right: Option<field.Value>) -> bool {
+    switch left {
+        Option.none => false
+        Option.some(first) => match(right, &first)
+    }
+}
+
+fn match(right: Option<field.Value>, first: &field.Value) -> bool {
+    switch right {
+        Option.none => false
+        Option.some(second) => first.same(&second)
+    }
+}
+
+fn delta(left: Option<field.Value>, right: Option<field.Value>) -> i64 {
+    switch left {
+        Option.none => 0
+        Option.some(first) => grade(right, &first)
+    }
+}
+
+fn grade(right: Option<field.Value>, first: &field.Value) -> i64 {
+    switch right {
+        Option.none => 0
+        Option.some(second) => first.rank(&second)
+    }
+}

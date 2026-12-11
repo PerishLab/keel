@@ -1,0 +1,283 @@
+import keel.tree.order
+
+pub const limit: usize = 64
+pub const ceiling: usize = 4096
+pub const sign: u64 = 0x8000000000000000
+const blank: u8 = 0
+const room: usize = 1024
+
+enum Byte: u8 {
+    ascii = 0x7f
+    rest = 0x80
+    cap = 0x8f
+    floor = 0x90
+    cut = 0x9f
+    low = 0xa0
+    tail = 0xbf
+    mask = 0xc0
+    two = 0xc2
+    wide = 0xdf
+    lead = 0xe0
+    split = 0xed
+    last = 0xef
+    quad = 0xf0
+    peak = 0xf4
+}
+
+Byte : Copy {}
+
+pub enum Status: u8 {
+    none = 0
+    shape = 1
+    kind = 2
+    blank = 3
+    miss = 4
+    taken = 5
+    unique = 6
+    orphan = 7
+    locked = 8
+    corrupt = 9
+    bound = 10
+    fault = 11
+    conflict = 12
+}
+
+Status : Copy {}
+
+pub enum Kind: u8 {
+    flag = 1
+    whole = 2
+    signed = 3
+    time = 4
+    code = 5
+    fixed = 6
+    text = 7
+    bytes = 8
+}
+
+Kind : Copy {}
+
+pub struct Spec {
+    pub kind: u8
+    pub optional: bool
+    pub width: usize
+}
+
+Spec : Copy {}
+
+pub struct Field {
+    pub kind: u8
+    pub optional: bool
+    pub width: usize
+    pub slot: usize
+}
+
+Field : Copy {}
+
+pub struct Value {
+    pub kind: u8
+    pub word: u64
+    pub size: usize
+    data: List<u8>
+}
+
+pub fn check(spec: Spec) -> bool {
+    early spec.kind < Kind.flag.raw() || spec.kind > Kind.bytes.raw() => false
+    early spec.kind == Kind.fixed.raw() => spec.width >= 1 && spec.width <= limit
+    early spec.kind == Kind.text.raw() || spec.kind == Kind.bytes.raw() => spec.width <= ceiling
+    early spec.kind == Kind.code.raw() => true
+    spec.width == 0
+}
+
+pub fn required(kind: u8) -> Spec {
+    Spec { kind, optional: false, width: 0 }
+}
+
+pub fn optional(kind: u8) -> Spec {
+    Spec { kind, optional: true, width: 0 }
+}
+
+pub fn fixed(width: usize, allow: bool) -> Spec {
+    Spec { kind: Kind.fixed.raw(), optional: allow, width }
+}
+
+pub fn choice(bound: usize, allow: bool) -> Spec {
+    Spec { kind: Kind.code.raw(), optional: allow, width: bound }
+}
+
+pub fn empty() -> List<u8> {
+    List.filled(1, blank)
+}
+
+pub fn copy(raw: &[u8]) -> List<u8> {
+    early raw.len() == 0 => empty()
+    let out = List.filled(raw.len(), blank)
+    (&var out).copy(raw)
+    out
+}
+
+pub fn text(source: Text) -> Value {
+    let hold = List.filled(room, blank)
+    const used = source.write(&var hold, 0)
+    Value { kind: Kind.text.raw(), word: 0, size: used, data: copy(&hold[..used]) }
+}
+
+fn trail(octet: u8) -> bool {
+    (octet & Byte.mask.raw()) == Byte.rest.raw()
+}
+
+fn span(first: u8) -> usize {
+    early first <= Byte.ascii.raw() => 1
+    early first >= Byte.two.raw() && first <= Byte.wide.raw() => 2
+    early first >= Byte.lead.raw() && first <= Byte.last.raw() => 3
+    early first >= Byte.quad.raw() && first <= Byte.peak.raw() => 4
+    0
+}
+
+fn second(first: u8, next: u8) -> bool {
+    early first == Byte.lead.raw() => next >= Byte.low.raw() && next <= Byte.tail.raw()
+    early first == Byte.split.raw() => next >= Byte.rest.raw() && next <= Byte.cut.raw()
+    early first == Byte.quad.raw() => next >= Byte.floor.raw() && next <= Byte.tail.raw()
+    early first == Byte.peak.raw() => next >= Byte.rest.raw() && next <= Byte.cap.raw()
+    trail(next)
+}
+
+fn step(raw: &[u8], at: usize) -> usize {
+    const first = raw[at]
+    const need = span(first)
+    early need == 0 || raw.len() - at < need => 0
+    early need == 1 => 1
+    early !second(first, raw[at + 1]) => 0
+    for offset in 2..need {
+        early !trail(raw[at + offset]) => 0
+    }
+    need
+}
+
+pub fn legal(raw: &[u8]) -> bool {
+    let at: usize = 0
+    loop {
+        early at >= raw.len() => break
+        const move = step(raw, at)
+        early move == 0 => break
+        at += move
+    }
+    at == raw.len()
+}
+
+pub fn null() -> Value {
+    Value { kind: 0, word: 0, size: 0, data: empty() }
+}
+
+pub fn flag(value: bool) -> Value {
+    Value { kind: Kind.flag.raw(), word: order.pick(value, 1, 0), size: 0, data: empty() }
+}
+
+pub fn whole(value: u64) -> Value {
+    Value { kind: Kind.whole.raw(), word: value, size: 0, data: empty() }
+}
+
+pub fn signed(value: i64) -> Value {
+    Value { kind: Kind.signed.raw(), word: value.as<u64>(), size: 0, data: empty() }
+}
+
+pub fn time(value: u64) -> Value {
+    Value { kind: Kind.time.raw(), word: value, size: 0, data: empty() }
+}
+
+pub fn code(value: u64) -> Value {
+    Value { kind: Kind.code.raw(), word: value, size: 0, data: empty() }
+}
+
+pub fn token(raw: &[u8]) -> Value {
+    Value { kind: Kind.fixed.raw(), word: 0, size: raw.len(), data: copy(raw) }
+}
+
+pub fn words(raw: &[u8]) -> Value {
+    Value { kind: Kind.text.raw(), word: 0, size: raw.len(), data: copy(raw) }
+}
+
+pub fn raw(bytes: &[u8]) -> Value {
+    Value { kind: Kind.bytes.raw(), word: 0, size: bytes.len(), data: copy(bytes) }
+}
+
+pub fn flip(value: i64) -> u64 {
+    value.as<u64>() ^ sign
+}
+
+pub fn restore(word: u64) -> i64 {
+    (word ^ sign).as<i64>()
+}
+
+fn compare(left: u64, right: u64) -> i64 {
+    early left < right => -1
+    early left > right => 1
+    0
+}
+
+fn variable(spec: Field, item: &Value) -> u8 {
+    const top = order.pick(spec.width == 0, ceiling.as<u64>(), spec.width.as<u64>()).as<usize>()
+    early item.size > top => Status.bound.raw()
+    early spec.kind == Kind.text.raw() && !legal(item.slice()) => Status.kind.raw()
+    Status.none.raw()
+}
+
+Field : Self {
+    pub fn check(self: Self, item: &Value) -> u8 {
+        early item.kind == 0 && self.optional => Status.none.raw()
+        early item.kind == 0 => Status.blank.raw()
+        early item.kind != self.kind => Status.kind.raw()
+        early self.kind == Kind.flag.raw() && item.word > 1 => Status.kind.raw()
+        early self.kind == Kind.code.raw() && self.width > 0 && item.word >= self.width.as<u64>() => Status.kind.raw()
+        early self.kind == Kind.fixed.raw() && item.size != self.width => Status.kind.raw()
+        early self.kind == Kind.text.raw() || self.kind == Kind.bytes.raw() => variable(self, item)
+        Status.none.raw()
+    }
+}
+
+Value : Self {
+    pub fn absent(self: &Self) -> bool {
+        self.kind == 0
+    }
+    pub fn slice(self: &Self) -> &[u8] {
+        &self.data[..self.size]
+    }
+    pub fn clone(self: &Self) -> Value {
+        Value { kind: self.kind, word: self.word, size: self.size, data: copy(self.slice()) }
+    }
+    pub fn flag(self: &Self) -> Option<bool> {
+        early self.kind != Kind.flag.raw() => Option.none
+        Option.some(self.word != 0)
+    }
+    pub fn whole(self: &Self) -> Option<u64> {
+        early self.kind != Kind.whole.raw() => Option.none
+        Option.some(self.word)
+    }
+    pub fn signed(self: &Self) -> Option<i64> {
+        early self.kind != Kind.signed.raw() => Option.none
+        Option.some(self.word.as<i64>())
+    }
+    pub fn time(self: &Self) -> Option<u64> {
+        early self.kind != Kind.time.raw() => Option.none
+        Option.some(self.word)
+    }
+    pub fn code(self: &Self) -> Option<u64> {
+        early self.kind != Kind.code.raw() => Option.none
+        Option.some(self.word)
+    }
+    pub fn same(self: &Self, other: &Value) -> bool {
+        early self.kind != other.kind => false
+        early self.kind == 0 => true
+        early self.kind >= Kind.fixed.raw() => order.rank(self.slice(), other.slice()) == 0
+        self.word == other.word
+    }
+    pub fn rank(self: &Self, other: &Value) -> i64 {
+        early self.kind == 0 && other.kind == 0 => 0
+        early self.kind == 0 => -1
+        early other.kind == 0 => 1
+        early self.kind != other.kind => compare(self.kind.as<u64>(), other.kind.as<u64>())
+        early self.kind == Kind.signed.raw() => compare(self.word ^ sign, other.word ^ sign)
+        early self.kind >= Kind.fixed.raw() => order.rank(self.slice(), other.slice())
+        compare(self.word, other.word)
+    }
+}
