@@ -1,0 +1,119 @@
+import keel.root.engine.kernel
+import keel.root.journal.{batch, writer}
+import keel.root.meta
+import keel.shape
+import keel.space.chaos.seed
+import keel.tree.order
+
+pub enum Mode: u8 {
+    none = 0
+    write = 1
+    sync = 2
+    tear = 3
+    meta = 4
+    data = 5
+}
+
+Mode : Copy {}
+
+fn kept(width: usize, sector: usize, dice: &var seed.Seed) -> usize {
+    const cells = width / sector
+    early cells <= 1 => 1
+    1 + dice.pick(cells - 1)
+}
+
+pub fn clear(engine: &var kernel.Engine) {
+    (&var engine.store.disk).arm(shape.Kind.idle, 0)
+    (&var engine.log).arm(shape.Kind.idle, 0)
+}
+
+pub fn crash(engine: &var kernel.Engine) {
+    (&var engine.store.disk).crash()
+    (&var engine.log).crash()
+}
+
+fn lane(fit: bool) -> shape.Kind {
+    early fit => shape.Kind.tear
+    shape.Kind.sync
+}
+
+Mode : Self {
+    fn flip(self: Self, dice: &var seed.Seed, engine: &var kernel.Engine) {
+        early self != Mode.meta
+        const hold = kept(engine.store.disk.form.page, engine.store.disk.form.sector, dice)
+        const next = 1 - meta.side(engine.check().epoch)
+        (&var engine.store.disk).load(next.as<usize>() * engine.store.disk.form.page, hold)
+        (&var engine.store.disk).arm(shape.Kind.tear, 2)
+    }
+    fn tear(self: Self, group: &batch.Batch, dice: &var seed.Seed, engine: &var kernel.Engine) {
+        early self != Mode.tear
+        clear(engine)
+        const need = writer.measure(engine.log.form.page, group)
+        const room = engine.track.deck.head.stop() - engine.track.deck.cursor
+        const fit = need > 0 && need <= room
+        const hold = kept(engine.log.form.page, engine.log.form.sector, dice)
+        const at = engine.track.deck.cursor.as<usize>() * engine.log.form.page
+        (&var engine.log).load(at, hold)
+        const wait = order.pick(fit, need + 1, 1).as<usize>()
+        (&var engine.log).arm(lane(fit), wait)
+    }
+    pub fn stage(self: Self, dice: &var seed.Seed, engine: &var kernel.Engine) {
+        clear(engine)
+        switch self {
+            Mode.none => {}
+            Mode.write => (&var engine.log).arm(shape.Kind.write, 1)
+            Mode.sync => (&var engine.log).arm(shape.Kind.sync, 1)
+            Mode.tear => {
+                const hold = kept(engine.log.form.page, engine.log.form.sector, dice)
+                const at = engine.track.deck.cursor.as<usize>() * engine.log.form.page
+                (&var engine.log).load(at, hold)
+                (&var engine.log).arm(shape.Kind.tear, 2)
+            }
+            Mode.data => (&var engine.store.disk).arm(shape.Kind.sync, 1)
+            Mode.meta => self.flip(dice, engine)
+        }
+    }
+    pub fn apply(self: Self, group: &batch.Batch, dice: &var seed.Seed, engine: &var kernel.Engine) {
+        switch self {
+            Mode.tear => self.tear(group, dice, engine)
+            Mode.none => clear(engine)
+            Mode.write => self.stage(dice, engine)
+            Mode.sync => self.stage(dice, engine)
+            Mode.meta => self.stage(dice, engine)
+            Mode.data => self.stage(dice, engine)
+        }
+    }
+}
+
+pub fn pick(allow: bool, wide: bool, dice: &var seed.Seed) -> Mode {
+    early !allow => Mode.none
+    const span = order.pick(wide, 60, 24).as<usize>()
+    const roll = dice.pick(span)
+    early roll == 0 => Mode.write
+    early roll == 1 => Mode.sync
+    early roll == 2 => Mode.tear
+    Mode.none
+}
+
+pub fn hurt(flag: bool) -> Mode {
+    early !flag => Mode.none
+    Mode.data
+}
+
+pub fn locate(engine: &kernel.Engine) -> u64 {
+    const check = engine.check().lsn
+    const water = engine.water().lsn
+    early water <= check => meta.none
+    const head = engine.track.deck.head
+    const first = head.first()
+    const cursor = engine.track.deck.cursor
+    early cursor <= first => meta.none
+    const width = engine.log.form.page
+    let found = meta.none
+    for page in first..cursor {
+        const start = page.as<usize>() * width
+        const blank = meta.blank(&engine.log.base[start..start + width])
+        found = order.pick(!blank && found == meta.none, page, found)
+    }
+    found
+}

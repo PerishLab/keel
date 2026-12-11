@@ -1,10 +1,23 @@
-import keel.{place, shape}
+import keel.{place, seal, shape}
 import keel.root.{free, meta, mount, swap}
-import keel.root.journal.segment
+import keel.root.journal.{segment, writer}
 import keel.space.map
+import keel.tree.{branch, frame, leaf, order}
 
 const blank: u8 = 0
+const zero: u64 = 0
+const limit: usize = 64
 pub const pair: u64 = 2
+
+enum Spot: usize {
+    octet = 8
+    count = 24
+    main = 32
+    twin = 40
+    header = 48
+}
+
+Spot : Copy {}
 
 pub fn slot(turn: u64, span: u64) -> u64 {
     early meta.side(turn) == 0 => meta.slots
@@ -17,6 +30,15 @@ struct Seed {
 }
 
 Seed : Copy {}
+
+struct Mark {
+    floor: u64
+    limit: u64
+    used: u64
+    raw: List<u8>
+    stack: List<u64>
+    step: List<u64>
+}
 
 Seed : Self {
     fn clean(self: Self, disk: &var place.Place, raw: &var [u8]) -> meta.Status {
@@ -35,6 +57,109 @@ Seed : Self {
         early self.need == 0 => status
         status
     }
+}
+
+Mark : Self {
+    fn set(self: &var Self, page: u64, store: &writer.Store) -> bool {
+        early page < self.floor || page >= self.limit => false
+        early store.pages.holds(page) != map.Fault.none => false
+        const unit = Spot.octet.raw().as<u64>()
+        const at = Spot.header.raw() + (page / unit).as<usize>()
+        const bit = (1 << (page % unit)).as<u8>()
+        early (self.raw[at] & bit) != 0 => false
+        self.raw[at] = self.raw[at] | bit
+        self.used += 1
+        true
+    }
+    fn chain(self: &var Self, head: u64, store: &var writer.Store) -> bool {
+        let hold = List.filled(order.cap(store.disk.form.page), blank)
+        let page = head
+        let hop: usize = 0
+        let ok = true
+        loop {
+            early !ok || page == meta.none => break
+            ok = hop < order.Desk.hop.raw() && self.set(page, store)
+            early !ok => break
+            const view = frame.load(&var store.ring, &var store.disk, page, &var hold)
+            ok = view.tone == order.Tone.pass.raw() && view.role == frame.spill()
+            early !ok => break
+            page = seal.read(&hold, 0, Spot.octet.raw())
+            hop += 1
+        }
+        ok
+    }
+    fn leaf(self: &var Self, body: &[u8], store: &var writer.Store) -> bool {
+        const total = order.count(body)
+        for index in 0..total {
+            const spot = leaf.Spot { index }
+            early spot.mode(body) != 1 => continue
+            early !self.chain(spot.head(body), store) => false
+        }
+        true
+    }
+    fn enter(self: &var Self, top: usize, body: &var [u8], store: &var writer.Store) -> u8 {
+        const page = self.stack[top]
+        const next = self.step[top]
+        const view = frame.load(&var store.ring, &var store.disk, page, body)
+        early view.tone != order.Tone.pass.raw() || view.used != body.len().as<u64>() => 2
+        early next == 0 && !self.set(page, store) => 2
+        early view.role == frame.leaf() => order.pick(self.leaf(body, store), 1, 2).as<u8>()
+        early view.role != frame.branch() => 2
+        const total = order.count(body).as<u64>()
+        early next > total => 1
+        early top + 1 >= limit => 2
+        self.step[top] = next + 1
+        self.stack[top + 1] = branch.Spot { index: next.as<usize>() }.child(body)
+        self.step[top + 1] = 0
+        0
+    }
+    fn walk(self: &var Self, root: u64, store: &var writer.Store) -> bool {
+        early root == meta.none => true
+        let body = List.filled(order.cap(store.disk.form.page), blank)
+        self.stack[0] = root
+        self.step[0] = 0
+        let top: usize = 0
+        let ok = true
+        let live = true
+        loop {
+            early !ok || !live => break
+            const move = self.enter(top, &var body, store)
+            ok = move != 2
+            early !ok => break
+            const pushed = move == 0
+            const down = order.pick(top > 0, top.as<u64>(), 1).as<usize>() - 1
+            live = pushed || top > 0
+            top = order.pick(pushed, (top + 1).as<u64>(), down.as<u64>()).as<usize>()
+        }
+        ok
+    }
+    fn finish(self: &var Self) -> List<u8> {
+        const unit = Spot.octet.raw()
+        seal.write(&var self.raw, Spot.count.raw(), self.used, unit)
+        const sum = seal.digest(&self.raw[..Spot.main.raw()], &self.raw[Spot.header.raw()..])
+        seal.write(&var self.raw, Spot.main.raw(), sum.main, unit)
+        seal.write(&var self.raw, Spot.twin.raw(), sum.twin, unit)
+        let out = List.filled(self.raw.len(), blank)
+        (&var out).copy(&self.raw)
+        out
+    }
+}
+
+pub fn image(banks: u64, item: meta.Meta, store: &var writer.Store) -> Option<List<u8>> {
+    early banks < pair => Option.none
+    let table = map.open(item.capacity, meta.slots)?
+    const hold = item.span * banks
+    early swap.reserve(hold, &var table) != meta.Status.none => Option.none
+    let mark = Mark {
+        floor: meta.slots + hold,
+        limit: item.capacity,
+        used: hold,
+        raw: table.pack(),
+        stack: List.filled(limit, zero),
+        step: List.filled(limit, zero),
+    }
+    early !mark.walk(item.tree, store) => Option.none
+    Option.some(mark.finish())
 }
 
 pub fn format(banks: u64, disk: &var place.Place) -> meta.Status {

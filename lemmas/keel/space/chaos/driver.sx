@@ -1,0 +1,285 @@
+import keel.{place, shape}
+import keel.root.command.stamp
+import keel.root.engine.kernel
+import keel.root.journal.{batch, segment}
+import keel.root.meta
+import keel.space.chaos.{audit, book, fault, rot, seed, work}
+import keel.space.epoch
+import keel.tree.order
+
+pub const goal: u64 = 1000000
+
+pub struct Spec {
+    pub seed: u64
+    pub width: usize
+    pub pages: usize
+    pub stride: u64
+    pub slots: usize
+    pub steps: u64
+}
+
+Spec : Copy {}
+
+pub struct Tally {
+    pub steps: u64
+    pub commits: u64
+    pub crashes: u64
+    pub checks: u64
+    pub flaws: u64
+    pub faults: u64
+}
+
+Tally : Copy {}
+
+pub struct Outcome {
+    pub status: u8
+    pub tally: Tally
+    pub seed: u64
+}
+
+Outcome : Copy {}
+
+struct State {
+    spec: Spec
+    dice: seed.Seed
+    tally: Tally
+    book: book.Book
+}
+
+pub fn empty(status: u8, base: u64) -> Outcome {
+    const tally = Tally { steps: 0, commits: 0, crashes: 0, checks: 0, flaws: 0, faults: 0 }
+    Outcome { status, tally, seed: base }
+}
+
+fn plan(spec: Spec) -> kernel.Plan {
+    const auto = order.pick(spec.steps > 10000, 48, 16)
+    kernel.Plan { cache: 48, room: 2048, slots: 4, stride: spec.stride, auto, quota: spec.stride * 2 }
+}
+
+fn add(left: Tally, right: Tally) -> Tally {
+    Tally { steps: left.steps + right.steps, commits: left.commits + right.commits, crashes: left.crashes + right.crashes, checks: left.checks + right.checks, flaws: left.flaws + right.flaws, faults: left.faults + right.faults }
+}
+
+fn boot(spec: Spec) -> Option<kernel.Engine> {
+    const data = shape.Shape { sector: shape.grain, page: spec.width, span: spec.width * spec.pages }
+    const log = shape.Shape { sector: shape.grain, page: spec.width, span: spec.width * (spec.stride.as<usize>() * 4) }
+    const layout = plan(spec)
+    let disk = place.open(data)?
+    let journal = place.open(log)?
+    early layout.format(&var disk, &var journal) != segment.Status.none.raw() => Option.none
+    let report = kernel.empty()
+    layout.open(&var report, disk, journal)
+}
+
+State : Self {
+    fn wide(self: &Self) -> bool {
+        self.spec.steps > 10000
+    }
+    fn group(self: &var Self, base: u64, count: usize) -> Option<batch.Batch> {
+        let group = batch.open()
+        const bulk = self.wide()
+        const rare = order.pick(bulk, 96, 24).as<usize>()
+        for index in 0..count {
+            const item = work.Plan { wide: bulk, spill: self.dice.chance(1, rare) }
+            const list = item.frame(&var self.dice, &self.book)?
+            self.tally.steps += list.size().as<u64>()
+            const mark = stamp.make(base + index.as<u64>() + 1, stamp.zero, (&var self.dice).mark())
+            group = group.push(mark, &list)?
+        }
+        Option.some(group)
+    }
+    fn commit(self: &var Self, group: &batch.Batch, report: &batch.Report) -> u8 {
+        early !report.pass() => 0
+        for index in 0..group.size() {
+            early report.code(index) != segment.Status.none.raw() => continue
+            early !(&var self.book).apply(group.slice(index), report.lsn(index)) => 61
+            self.tally.commits += 1
+        }
+        0
+    }
+    fn inspect(self: &var Self, strict: bool, report: audit.Report, engine: &kernel.Engine) -> u8 {
+        const tail = fault.locate(engine)
+        const page = order.pick(strict, report.sample, meta.none)
+        early !strict && tail == meta.none => 0
+        const bad = rot.check(page, tail, engine)
+        early bad != 0 => bad
+        self.tally.flaws += 1
+        0
+    }
+    fn recover(self: &var Self, strict: bool, engine: &var kernel.Engine) -> u8 {
+        fault.clear(engine)
+        fault.crash(engine)
+        let report = kernel.empty()
+        switch engine.reboot(&var report) {
+            Option.none => 62
+            Option.some(fresh) => {
+                *engine = fresh
+                early report.status != segment.Status.none.raw() => 63
+                self.tally.crashes += 1
+                const matched = (&self.book).verify(engine)
+                early matched != 0 => matched
+                const tree = audit.tree(strict, engine)
+                early tree.code != 0 => tree.code
+                self.inspect(strict, tree, engine)
+            }
+        }
+    }
+    fn drop(self: &Self, engine: &var kernel.Engine) -> u8 {
+        early self.spec.slots == 0 => 64
+        engine.cancel()
+        64
+    }
+    fn split(self: &var Self, engine: &var kernel.Engine) -> u8 {
+        const began = engine.begin()
+        early began == segment.Status.empty.raw() && engine.water().lsn == engine.check().lsn => 0
+        early began != segment.Status.none.raw() => 64
+        early engine.fence() != segment.Status.none.raw() => self.drop(engine)
+        fault.Mode.meta.stage(&var self.dice, engine)
+        const sealed = engine.seal()
+        fault.clear(engine)
+        self.tally.faults += order.pick(sealed != segment.Status.none.raw(), 1, 0)
+        self.recover(false, engine)
+    }
+    fn fold(self: &var Self, flag: bool, engine: &var kernel.Engine) -> u8 {
+        early flag && self.dice.chance(1, 2) => self.split(engine)
+        fault.hurt(flag).stage(&var self.dice, engine)
+        const status = engine.compact()
+        fault.clear(engine)
+        const idle = status == segment.Status.empty.raw() && engine.water().lsn == engine.check().lsn
+        const ok = status == segment.Status.none.raw() || idle
+        self.tally.checks += order.pick(status == segment.Status.none.raw(), 1, 0)
+        self.tally.faults += order.pick(!ok && flag, 1, 0)
+        early !ok && !flag => 64
+        early flag && !ok => self.recover(false, engine)
+        0
+    }
+    fn hold(self: &var Self, engine: &var kernel.Engine) -> u8 {
+        switch engine.snapshot() {
+            Option.none => 65
+            Option.some(pinned) => {
+                let snap = pinned
+                const frozen = (&self.book).clone()
+                const one = self.turn(false, engine)
+                const checked = (&frozen).inspect(&snap, engine)
+                const closed = engine.release(&var snap)
+                early one != 0 => one
+                early checked != 0 => checked
+                early closed != epoch.Status.none => 66
+                0
+            }
+        }
+    }
+    fn deliver(self: &var Self, mode: fault.Mode, group: &batch.Batch, engine: &var kernel.Engine) -> u8 {
+        const before = engine.summary().checks
+        mode.apply(group, &var self.dice, engine)
+        const report = engine.submit(group)
+        fault.clear(engine)
+        const after = engine.summary().checks
+        self.tally.checks += order.pick(after > before, (after - before).as<u64>(), 0)
+        const failed = !report.pass()
+        self.tally.faults += order.pick(failed && mode != fault.Mode.none, 1, 0)
+        const updated = self.commit(group, &report)
+        early updated != 0 => updated
+        early engine.summary().used > self.spec.stride * 4 => 68
+        early mode == fault.Mode.tear => self.recover(false, engine)
+        0
+    }
+    fn tear(self: &var Self, engine: &var kernel.Engine) -> u8 {
+        const item = work.Plan { wide: false, spill: self.dice.chance(1, 3) }
+        switch item.single(engine.water().time, &var self.dice, &self.book) {
+            Option.none => 67
+            Option.some(built) => {
+                self.tally.steps += 1
+                self.deliver(fault.Mode.tear, &built, engine)
+            }
+        }
+    }
+    fn turn(self: &var Self, allow: bool, engine: &var kernel.Engine) -> u8 {
+        const mode = fault.pick(allow, self.wide(), &var self.dice)
+        early mode == fault.Mode.tear => self.tear(engine)
+        const count = order.pick(self.wide(), (3 + self.dice.pick(2)).as<u64>(), (1 + self.dice.pick(4)).as<u64>()).as<usize>()
+        switch self.group(engine.water().time, count) {
+            Option.none => 67
+            Option.some(built) => self.deliver(mode, &built, engine)
+        }
+    }
+    fn pin(self: &var Self, round: usize, engine: &var kernel.Engine) -> u8 {
+        early round % order.pick(self.wide(), 120, 17).as<usize>() != 0 => 0
+        self.hold(engine)
+    }
+    fn check(self: &var Self, round: usize, engine: &var kernel.Engine) -> u8 {
+        early round % order.pick(self.wide(), 150, 23).as<usize>() != 0 => 0
+        self.fold(self.dice.chance(1, 2), engine)
+    }
+    fn probe(self: &var Self, round: usize, engine: &var kernel.Engine) -> u8 {
+        const one = self.turn(true, engine)
+        early one != 0 => one
+        const held = self.pin(round, engine)
+        early held != 0 => held
+        const folded = self.check(round, engine)
+        early folded != 0 => folded
+        early round % order.pick(self.wide(), 120, 31).as<usize>() != 0 => 0
+        self.recover(false, engine)
+    }
+    fn finish(self: &var Self, status: u8) -> Outcome {
+        Outcome { status, tally: self.tally, seed: self.dice.next() }
+    }
+    fn execute(self: &var Self, live: kernel.Engine) -> Outcome {
+        let engine = live
+        let round: usize = 0
+        let status: u8 = 0
+        loop {
+            early status != 0 || self.tally.steps >= self.spec.steps => break
+            round += 1
+            status = self.probe(round, &var engine)
+        }
+        early status != 0 => self.finish(status)
+        status = self.fold(false, &var engine)
+        early status != 0 => self.finish(status)
+        status = self.recover(true, &var engine)
+        early status != 0 => self.finish(status)
+        early (&engine).summary().used > self.spec.stride => self.finish(69)
+        self.finish(0)
+    }
+}
+
+pub fn run(spec: Spec) -> Outcome {
+    switch boot(spec) {
+        Option.none => empty(60, spec.seed)
+        Option.some(engine) => switch book.open(spec.slots, book.room) {
+            Option.none => empty(60, spec.seed)
+            Option.some(ledger) => {
+                const tally = Tally { steps: 0, commits: 0, crashes: 0, checks: 0, flaws: 0, faults: 0 }
+                let state = State { spec, dice: seed.open(spec.seed), tally, book: ledger }
+                state.execute(engine)
+            }
+        }
+    }
+}
+
+pub fn shard(base: u64, turn: usize, steps: u64) -> Outcome {
+    const wide = turn % 4 == 3
+    const width = order.pick(wide, shape.wide.as<u64>(), shape.compact.as<u64>()).as<usize>()
+    const pages = order.pick(wide, 128, 256).as<usize>()
+    const stride = order.pick(wide, 10, 14)
+    const salt = base ^ ((turn.as<u64>() + 1) * 0x9e3779b97f4a7c15)
+    run(Spec { seed: salt, width, pages, stride, slots: 64, steps })
+}
+
+pub fn suite(base: u64, target: u64, chunk: u64) -> Outcome {
+    let total = Tally { steps: 0, commits: 0, crashes: 0, checks: 0, flaws: 0, faults: 0 }
+    let next = base
+    let status: u8 = 0
+    let turn: usize = 0
+    loop {
+        early status != 0 || total.steps >= target => break
+        const left = target - total.steps
+        const steps = order.pick(left < chunk, left, chunk)
+        const got = shard(next, turn, steps)
+        status = got.status
+        total = add(total, got.tally)
+        next = got.seed
+        turn += 1
+    }
+    Outcome { status, tally: total, seed: next }
+}

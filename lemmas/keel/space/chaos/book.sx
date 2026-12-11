@@ -1,0 +1,271 @@
+import keel.root.command.{entry, packet, stamp}
+import keel.root.engine.kernel
+import keel.root.journal.writer
+import keel.root.view.{cursor, snapshot}
+import keel.space.chaos.seed
+import keel.space.epoch
+import keel.tree.order
+
+const blank: u8 = 0
+const twist: u64 = 0x9e3779b97f4a7c15
+pub const head: usize = 20
+pub const room: usize = 5600
+const group: usize = 16
+const high: usize = 256
+
+pub struct Book {
+    pub slots: usize
+    pub cap: usize
+    live: List<u8>
+    size: List<usize>
+    data: List<u8>
+}
+
+pub fn open(slots: usize, cap: usize) -> Option<Book> {
+    early slots == 0 || cap == 0 => Option.none
+    Option.some(Book {
+        slots,
+        cap,
+        live: List.filled(slots, blank),
+        size: List.filled(slots, 0),
+        data: List.filled(slots * cap, blank),
+    })
+}
+
+enum Spot: usize {
+    group = 5
+    slash = 6
+    upper = 7
+    lower = 8
+    tail = 9
+}
+
+Spot : Copy {}
+
+pub fn key(slot: usize) -> List<u8> {
+    let out = List.filled(head, blank)
+    "keel/".write(&var out, 0)
+    out[Spot.group.raw()] = (65 + ((slot / group) % 26)).as<u8>()
+    out[Spot.slash.raw()] = 47
+    out[Spot.upper.raw()] = (slot / high).as<u8>()
+    out[Spot.lower.raw()] = (slot % high).as<u8>()
+    for index in Spot.tail.raw()..head {
+        out[index] = ((slot * 31 + index * 7 + 13) % 251).as<u8>()
+    }
+    out
+}
+
+pub fn slot(raw: &[u8]) -> Option<usize> {
+    early raw.len() != head => Option.none
+    const found = raw[Spot.upper.raw()].as<usize>() * high + raw[Spot.lower.raw()].as<usize>()
+    const want = key(found)
+    early order.rank(raw, &want) != 0 => Option.none
+    Option.some(found)
+}
+
+pub fn body(dice: &var seed.Seed, big: bool, cap: usize) -> List<u8> {
+    const small = 12 + dice.pick(120)
+    const middle = 160 + dice.pick(420)
+    const large = order.least(cap, 4250 + dice.pick(900))
+    const size = order.pick(big, large.as<u64>(), order.pick(dice.chance(1, 3), middle.as<u64>(), small.as<u64>())).as<usize>()
+    let out = List.filled(size, blank)
+    const word = dice.next()
+    for index in 0..size {
+        out[index] = ((word + index.as<u64>() * 17) % 251).as<u8>()
+    }
+    out
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    order.rank(left, right) == 0
+}
+
+struct Note {
+    lsn: u64
+    mark: stamp.Stamp
+    index: usize
+}
+
+Note : Copy {}
+
+Book : Self {
+    pub fn clone(self: &Self) -> Book {
+        let live = List.filled(self.live.len(), blank)
+        (&var live).copy(&self.live)
+        let size = List.filled(self.size.len(), 0)
+        for index in 0..self.size.len() {
+            size[index] = self.size[index]
+        }
+        let data = List.filled(self.data.len(), blank)
+        (&var data).copy(&self.data)
+        Book { slots: self.slots, cap: self.cap, live, size, data }
+    }
+    pub fn has(self: &Self, index: usize) -> bool {
+        early index >= self.slots => false
+        self.live[index] != 0
+    }
+    pub fn slice(self: &Self, index: usize) -> &[u8] {
+        const start = index * self.cap
+        &self.data[start..start + self.size[index]]
+    }
+    pub fn put(self: &var Self, index: usize, raw: &[u8]) -> bool {
+        early index >= self.slots || raw.len() > self.cap => false
+        const start = index * self.cap
+        (&var self.data[start..start + raw.len()]).copy(raw)
+        self.size[index] = raw.len()
+        self.live[index] = 1
+        true
+    }
+    pub fn erase(self: &var Self, index: usize) -> bool {
+        early index >= self.slots => false
+        self.live[index] = 0
+        self.size[index] = 0
+        true
+    }
+    pub fn count(self: &Self) -> usize {
+        let total: usize = 0
+        for index in 0..self.slots {
+            total += order.pick(self.live[index] != 0, 1, 0).as<usize>()
+        }
+        total
+    }
+    fn guard(self: &Self, kind: u8, name: &[u8], value: &[u8]) -> bool {
+        const absent = kind == entry.Kind.absent.raw()
+        const equal = kind == entry.Kind.equal.raw()
+        early !absent && !equal => true
+        switch slot(name) {
+            Option.none => false
+            Option.some(target) => {
+                early absent => !self.has(target)
+                self.has(target) && same(self.slice(target), value)
+            }
+        }
+    }
+    fn check(self: &Self, list: &entry.Batch) -> bool {
+        for index in 0..list.size() {
+            early !self.guard(list.kind(index), list.key(index), list.value(index)) => false
+        }
+        true
+    }
+    fn move(self: &var Self, target: usize, source: usize) -> bool {
+        early !self.has(source) => false
+        let hold = List.filled(self.size[source], blank)
+        (&var hold).copy(self.slice(source))
+        self.put(target, &hold)
+    }
+    fn derive(self: &var Self, target: usize, note: Note, salt: &[u8]) -> bool {
+        let made = List.filled(stamp.width, blank)
+        const tag = note.lsn ^ (note.index.as<u64>() + 1) * twist
+        (&note.mark).mix(tag, salt, &var made)
+        self.put(target, &made)
+    }
+    fn copy(self: &var Self, target: usize, raw: &[u8]) -> bool {
+        switch slot(raw) {
+            Option.none => false
+            Option.some(source) => self.move(target, source)
+        }
+    }
+    fn one(self: &var Self, note: Note, list: &entry.Batch) -> bool {
+        const kind = list.kind(note.index)
+        early kind == entry.Kind.absent.raw() || kind == entry.Kind.equal.raw() => true
+        switch slot(list.key(note.index)) {
+            Option.none => false
+            Option.some(target) => {
+                early kind == entry.Kind.put.raw() => self.put(target, list.value(note.index))
+                early kind == entry.Kind.erase.raw() => self.erase(target)
+                early kind == entry.Kind.derive.raw() => self.derive(target, note, list.value(note.index))
+                self.copy(target, list.value(note.index))
+            }
+        }
+    }
+    fn effect(self: &var Self, lsn: u64, mark: stamp.Stamp, list: &entry.Batch) -> bool {
+        for index in 0..list.size() {
+            const note = Note { lsn, mark, index }
+            early !self.one(note, list) => false
+        }
+        true
+    }
+    pub fn apply(self: &var Self, raw: &[u8], lsn: u64) -> bool {
+        const parsed = packet.unpack(raw)
+        early parsed.fault != packet.Fault.none.raw() => false
+        early !self.check(&parsed.frame.batch) => false
+        self.effect(lsn, parsed.frame.stamp, &parsed.frame.batch)
+    }
+    fn point(self: &Self, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
+        for index in 0..self.slots {
+            const front = key(index)
+            const got = engine.read(snap, &front)
+            early !self.has(index) && got.tone != order.Tone.miss.raw() => 11
+            early !self.has(index) => continue
+            early got.tone != order.Tone.pass.raw() => 12
+            early !same(got.slice(), self.slice(index)) => 13
+        }
+        0
+    }
+    fn walk(self: &Self, scan: &var cursor.Cursor, store: &var writer.Store) -> u8 {
+        let tone = scan.first(&var store.ring, &var store.disk)
+        for index in 0..self.slots {
+            early !self.has(index) => continue
+            early tone != order.Tone.pass.raw() => 15
+            const want = key(index)
+            early !same(scan.key(), &want) => 16
+            early !same(scan.value(), self.slice(index)) => 17
+            tone = scan.next(&var store.ring, &var store.disk)
+        }
+        early tone != order.Tone.miss.raw() => 18
+        0
+    }
+    fn forward(self: &Self, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
+        switch cursor.full(snap) {
+            Option.none => 14
+            Option.some(got) => {
+                let scan = got
+                self.walk(&var scan, &var engine.store)
+            }
+        }
+    }
+    fn rewind(self: &Self, scan: &var cursor.Cursor, store: &var writer.Store) -> u8 {
+        let tone = scan.last(&var store.ring, &var store.disk)
+        for item in 0..self.slots {
+            const index = self.slots - 1 - item
+            early !self.has(index) => continue
+            early tone != order.Tone.pass.raw() => 20
+            const want = key(index)
+            early !same(scan.key(), &want) => 21
+            early !same(scan.value(), self.slice(index)) => 22
+            tone = scan.back(&var store.ring, &var store.disk)
+        }
+        early tone != order.Tone.miss.raw() => 23
+        0
+    }
+    fn reverse(self: &Self, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
+        switch cursor.full(snap) {
+            Option.none => 19
+            Option.some(got) => {
+                let scan = got
+                self.rewind(&var scan, &var engine.store)
+            }
+        }
+    }
+    pub fn inspect(self: &Self, snap: &snapshot.Snapshot, engine: &var kernel.Engine) -> u8 {
+        const one = self.point(snap, engine)
+        early one != 0 => one
+        const two = self.forward(snap, engine)
+        early two != 0 => two
+        self.reverse(snap, engine)
+    }
+    pub fn verify(self: &Self, engine: &var kernel.Engine) -> u8 {
+        switch engine.snapshot() {
+            Option.none => 24
+            Option.some(held) => {
+                let snap = held
+                const checked = self.inspect(&snap, engine)
+                const closed = engine.release(&var snap)
+                early checked != 0 => checked
+                early closed != epoch.Status.none => 25
+                early engine.store.ring.pinned() != 0 => 26
+                0
+            }
+        }
+    }
+}
