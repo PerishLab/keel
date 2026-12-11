@@ -1,0 +1,70 @@
+import keel.root.command.packet
+import keel.root.meta
+import keel.seal
+
+const word: usize = 8
+const span: usize = 32
+const blank: u8 = 0
+
+pub enum Fault: u8 {
+    none = 0
+    time = 1
+    lsn = 2
+    base = 3
+    limit = 4
+}
+
+Fault : Copy {}
+
+pub struct Water {
+    pub root: u64
+    pub epoch: u64
+    pub lsn: u64
+    pub time: u64
+}
+
+Water : Copy {}
+
+pub fn origin() -> Water {
+    Water {
+        root: meta.none,
+        epoch: 0,
+        lsn: 0,
+        time: 0,
+    }
+}
+
+pub fn from(root: u64, epoch: u64, lsn: u64, time: u64) -> Water {
+    Water { root, epoch, lsn, time }
+}
+
+Water : Self {
+    pub fn check(self: &Self, item: &packet.Frame) -> u8 {
+        early self.epoch == meta.none || item.base == meta.none => Fault.limit.raw()
+        early item.base != self.epoch => Fault.base.raw()
+        early item.lsn <= self.lsn => Fault.lsn.raw()
+        early item.stamp.time < self.time => Fault.time.raw()
+        Fault.none.raw()
+    }
+    pub fn advance(self: &Self, root: u64, item: &packet.Frame) -> Water {
+        Water {
+            root,
+            epoch: self.epoch + 1,
+            lsn: item.lsn,
+            time: item.stamp.time,
+        }
+    }
+    pub fn digest(self: &Self) -> seal.Sum {
+        let raw = List.filled(span, blank)
+        const empty = List.filled(1, blank)
+        seal.write(&var raw, 0, self.root, word)
+        seal.write(&var raw, word, self.epoch, word)
+        seal.write(&var raw, word * 2, self.lsn, word)
+        seal.write(&var raw, word * 3, self.time, word)
+        seal.digest(&raw, &empty[..0])
+    }
+    pub fn same(self: &Self, other: Water) -> bool {
+        early self.root != other.root || self.epoch != other.epoch => false
+        self.lsn == other.lsn && self.time == other.time
+    }
+}

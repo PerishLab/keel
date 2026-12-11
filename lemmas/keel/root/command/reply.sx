@@ -1,0 +1,112 @@
+import keel.root.command.clock
+import keel.seal
+import keel.tree.order
+
+const word: usize = 8
+const summary: usize = 48
+const blank: u8 = 0
+
+pub enum Status: u8 {
+    applied = 0
+    decode = 1
+    time = 2
+    lsn = 3
+    base = 4
+    limit = 5
+    bound = 6
+    conflict = 7
+    full = 8
+    fault = 9
+    lost = 10
+    busy = 11
+}
+
+Status : Copy {}
+
+pub struct Ledger {
+    pub allocated: u64
+    pub retired: u64
+    pub checked: usize
+    pub applied: usize
+}
+
+Ledger : Copy {}
+
+pub struct Receipt {
+    pub status: u8
+    pub detail: u8
+    pub index: usize
+    pub water: clock.Water
+    pub ledger: Ledger
+    pub digest: seal.Sum
+}
+
+Receipt : Copy {}
+
+pub fn map(tone: u64) -> u8 {
+    early tone == order.Tone.full.raw() => Status.full.raw()
+    early tone == order.Tone.lost.raw() => Status.lost.raw()
+    early tone == order.Tone.deny.raw() => Status.bound.raw()
+    Status.fault.raw()
+}
+
+pub fn guard(code: u8) -> u8 {
+    early code == clock.Fault.time.raw() => Status.time.raw()
+    early code == clock.Fault.lsn.raw() => Status.lsn.raw()
+    early code == clock.Fault.base.raw() => Status.base.raw()
+    Status.limit.raw()
+}
+
+pub fn reject(status: u8, detail: u8, index: usize, water: clock.Water) -> Receipt {
+    const ledger = Ledger { allocated: 0, retired: 0, checked: 0, applied: 0 }
+    const digest = (&ledger).digest(water)
+    Receipt {
+        status,
+        detail,
+        index,
+        water,
+        ledger,
+        digest,
+    }
+}
+
+pub fn done(water: clock.Water, ledger: Ledger) -> Receipt {
+    const digest = (&ledger).digest(water)
+    Receipt {
+        status: Status.applied.raw(),
+        detail: 0,
+        index: 0,
+        water,
+        ledger,
+        digest,
+    }
+}
+
+Ledger : Self {
+    pub fn digest(self: &Self, water: clock.Water) -> seal.Sum {
+        let raw = List.filled(summary, blank)
+        const empty = List.filled(1, blank)
+        seal.write(&var raw, 0, water.root, word)
+        seal.write(&var raw, word, water.epoch, word)
+        seal.write(&var raw, word * 2, water.lsn, word)
+        seal.write(&var raw, word * 3, water.time, word)
+        seal.write(&var raw, word * 4, self.allocated, word)
+        seal.write(&var raw, word * 5, self.retired, word)
+        seal.digest(&raw, &empty[..0])
+    }
+}
+
+Receipt : Self {
+    pub fn pass(self: &Self) -> bool {
+        self.status == Status.applied.raw()
+    }
+    pub fn same(self: &Self, other: Receipt) -> bool {
+        early self.status != other.status || self.detail != other.detail => false
+        early self.index != other.index || !self.water.same(other.water) => false
+        early self.ledger.allocated != other.ledger.allocated => false
+        early self.ledger.retired != other.ledger.retired => false
+        early self.ledger.checked != other.ledger.checked => false
+        early self.ledger.applied != other.ledger.applied => false
+        self.digest.main == other.digest.main && self.digest.twin == other.digest.twin
+    }
+}
