@@ -76,9 +76,42 @@ keel evolve --apply --json ./estate ./catalog.bin ./plan.tsv
 
 ## 在 Simplex Lemma 中接入
 
-消费方的 `simplex.toml` 使用完整发布坐标。
+下面的消费方用已安装的 stable `keel` CLI 对应的公开 Lemma 发行包生成合成空库。准备 `simplex`、`keel` 和 `curl`，在 POSIX shell 中整段运行。命令新建临时目录，所有输出都写在该目录内。
 
-```toml
+```text
+workspace/
+├── simplex.toml
+├── lemmas/ledger/
+│   ├── simplex.toml
+│   └── fixture.sx
+└── apps/sample/main.sx
+```
+
+依赖声明放在本地 `ledger` Lemma 的清单里。应用入口导入 `ledger.fixture`，由这个模块调用 `keel`。发行包和 seal 放入独立的 Simplex store，编译从 `workspace` 根目录执行。
+
+```sh
+(
+set -eu
+root=$(mktemp -d "${TMPDIR:-/tmp}/keel-sample.XXXXXX")
+printf 'Sample directory: %s\n' "$root"
+export SIMPLEX_HOME="$root/simplex"
+release=$(keel --version)
+version=${release#keel v}
+store="$SIMPLEX_HOME/store/perish/keel/$version/stable"
+source="https://simplex.perish.uk/perish/keel/$version/stable"
+mkdir -p "$store" "$root/workspace/lemmas/ledger" "$root/workspace/apps/sample" "$root/estate"
+curl -fsSL "$source/source.tar" -o "$store/source.tar"
+curl -fsSL "$source/seal.toml" -o "$store/seal.toml"
+
+cd "$root/workspace"
+cat >simplex.toml <<'TOML'
+schema = "simplex.workspace/v1"
+lemmas = ["ledger"]
+apps = ["sample"]
+terms = ["journal"]
+TOML
+
+cat >lemmas/ledger/simplex.toml <<TOML
 schema = "simplex.lemma/v1"
 
 [lemma]
@@ -88,7 +121,63 @@ version = "0.1.0"
 channel = "stable"
 
 [dependencies]
-keel = { scope = "perish", name = "keel", version = "0.34.0", channel = "stable" }
+keel = { scope = "perish", name = "keel", version = "$version", channel = "stable" }
+TOML
+
+cat >lemmas/ledger/fixture.sx <<'SX'
+import keel.{place, shape}
+import keel.root.engine.kernel
+import keel.root.journal.segment
+import keel.space.disk.file
+
+fn persist(name: Text, image: &place.Place) -> bool {
+    let path: [u8; 32] = [0; 32]
+    const size = name.write(&var path, 0)
+    switch file.create(&path[..size], image.form) {
+        Result.err(error) => false
+        Result.ok(device) => {
+            const status = device.mirror(image)
+            const closed = device.close()
+            status == file.Status.none && closed == file.Status.none
+        }
+    }
+}
+
+pub fn generate() -> Option<i64> {
+    const plan = kernel.Plan { cache: 24, room: 192, slots: 4, stride: 24, auto: 0, quota: 0 }
+    const data = shape.Shape { sector: shape.grain, page: shape.wide, span: shape.wide * 96 }
+    const log = shape.Shape { sector: shape.grain, page: shape.compact, span: shape.compact * 96 }
+    let disk = place.open(data)?
+    let journal = place.open(log)?
+    early plan.format(&var disk, &var journal) != segment.Status.none.raw() => Option.none
+    early !persist("data.keel", &disk) => Option.some(2)
+    early !persist("log.keel", &journal) => Option.some(3)
+    Option.some(0)
+}
+SX
+
+cat >apps/sample/main.sx <<'SX'
+import ledger.fixture
+
+pub fn main() -> i64 {
+    switch fixture.generate() {
+        Option.none => 1
+        Option.some(status) => status
+    }
+}
+SX
+
+simplex build apps/sample/main.sx --home "$SIMPLEX_HOME" -o "$root/sample"
+cd "$root/estate"
+touch estate.lock
+"$root/sample"
+keel inspect --json "$root/estate"
+keel doctor "$root/estate"
+)
 ```
+
+`Plan.format` 在两个内存 `Place` 上建立空数据盘和 WAL。示例使用 16 KiB 数据页、4 KiB WAL 帧及四段各 24 帧的 WAL 环。`file.create` 按各自的介质几何创建宿主文件，`Device.mirror` 将内存中已持久化的基线写入文件并显式同步。`estate.lock` 供 CLI 获取共享租约。
+
+用 Simplex `v0.3.2`、Keel CLI `v0.34.0` 和 `perish/keel 0.34.0 stable` 验证。`inspect` 与 `doctor` 均应退出 `0`，报告活跃槽为 `0`、检查点和重放 LSN 均为 `0`、创世状态为 `13`（未封印）、Catalog 状态为 `1`（空）。格式化后的空库已有可恢复的 MetaPage 和 WAL，完成 Estate 创世还需 `Estate.bootstrap` 持久化 `Seal`、首代 `Catalog` 和 `History(1)`。验证后只需删除命令开头打印的临时目录，其中包含合成库、应用二进制、工作区及下载缓存。
 
 从 `keel.place` 建立定偏移介质，从 `keel.root.engine.kernel` 打开事务引擎，再用 `keel.space.model.schema` 声明资源和关系。通过 `keel.root.gate.estate` 执行创世封印、授权读写和代际演化。外部规格用 Concord 的 Anchor、Member、Claim 和 Plan 账本验证唯一性、引用保护、修订冲突、作用域隔离和恢复。Claim 的租约索引以仓库和文件路径为键，同一仓库中争用租约的 Member 使用同一作用域。
