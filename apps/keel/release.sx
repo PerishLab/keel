@@ -6,7 +6,6 @@ import keel.{page, seal, shape}
 import keel.root.journal.record
 import keel.root.meta
 import keel.space.evolve.catalog
-import keel.tree.order
 import write
 
 const bound: u64 = 33554432
@@ -23,11 +22,8 @@ fn candidate(folder: &[u8], leaf: &[u8]) -> Option<List<u8>> {
     disk.load(&path, bound)
 }
 
-fn search(raw: &[u8], leaf: &[u8]) -> Option<List<u8>> {
+fn search(raw: &[u8], leaf: &[u8], split: u8) -> Option<List<u8>> {
     let start: usize = 0
-    const colon: u8 = 58
-    const semicolon: u8 = 59
-    const split = order.pick(raw ~ `;`, semicolon.as<u64>(), colon.as<u64>()).as<u8>()
     for end in 0..raw.len() + 1 {
         early end < raw.len() && raw[end] != split => continue
         const item = candidate(&raw[start..end], leaf)
@@ -39,18 +35,47 @@ fn search(raw: &[u8], leaf: &[u8]) -> Option<List<u8>> {
     Option.none
 }
 
-fn lookup(leaf: &[u8]) -> Option<List<u8>> {
+fn lookup(leaf: &[u8], windows: bool) -> Option<List<u8>> {
     early leaf ~ `[/\\]` => disk.load(leaf, bound)
-    let raw = List.filled(command.limit, write.zero)
+    early !windows => paths(leaf, 0x3a)
+    switch disk.load(leaf, bound) {
+        Option.some(bytes) => Option.some(bytes)
+        Option.none => paths(leaf, 0x3b)
+    }
+}
+
+fn paths(leaf: &[u8], split: u8) -> Option<List<u8>> {
+    let raw = List.filled(32768, write.zero)
+    early raw.len() != 32768 => Option.none
     let key: [u8; 4] = [write.zero; 4]
     "PATH".write(&var key, 0)
     switch env.find(&key, &var raw) {
         Result.err(error) => disk.load(leaf, bound)
         Result.ok(found) => switch found {
             Option.none => disk.load(leaf, bound)
-            Option.some(size) => search(&raw[..size], leaf)
+            Option.some(size) => search(&raw[..size], leaf, split)
         }
     }
+}
+
+fn windows() -> bool {
+    let name: [u8; 3] = [0x4e, 0x55, 0x4c]
+    const handle = Host.open(&name, 0)
+    early handle < 0 => false
+    Host.close(handle)
+    true
+}
+
+fn program(leaf: &[u8]) -> Option<List<u8>> {
+    early !windows() => lookup(leaf, false)
+    early leaf ~ `[.][^/\\]*$` => lookup(leaf, true)
+    const end = leaf.len()
+    early end + 4 > command.limit => Option.none
+    let name = List.filled(end + 4, write.zero)
+    early name.len() != end + 4 => Option.none
+    (&var name[..end]).copy(leaf)
+    ".exe".write(&var name, end)
+    lookup(&name, true)
 }
 
 fn source() -> Option<List<u8>> {
@@ -58,7 +83,7 @@ fn source() -> Option<List<u8>> {
         Option.some(raw) => Option.some(raw)
         Option.none => {
             const leaf = command.argument(0)?
-            lookup(&leaf)
+            program(&leaf)
         }
     }
 }
