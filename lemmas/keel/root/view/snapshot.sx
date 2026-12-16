@@ -1,8 +1,8 @@
-import keel.{page, place, pool}
+import keel.{page, place, pool, slot}
 import keel.root.{meta, swap}
 import keel.root.view.{prefix, stack}
 import keel.space.epoch
-import keel.tree.order
+import keel.tree.{branch, frame, leaf, order}
 
 pub const closed: u8 = 0
 pub const live: u8 = 1
@@ -23,8 +23,62 @@ pub struct Snapshot {
     lead: List<u8>
 }
 
+struct Seat {
+    index: usize
+    width: usize
+}
+
+Seat : Copy {}
+
 pub fn value(tone: u64) -> Value {
-    Value { tone, size: 0, data: List.filled(1, blank) }
+    Value { tone, size: 0, data: List.filled(0, blank) }
+}
+
+fn fault(code: slot.Status) -> Value {
+    early code == slot.Status.corrupt || code == slot.Status.stray => value(order.Tone.fault.raw())
+    value(order.Tone.lost.raw())
+}
+
+fn drop(seat: usize, tone: u64, ring: &var pool.Pool) -> Value {
+    early ring.drop(seat) != slot.Status.none => value(order.Tone.lost.raw())
+    value(tone)
+}
+
+fn overflow(item: stack.Chain, ring: &var pool.Pool, disk: &var place.Place) -> Value {
+    early item.total == 0 || item.total > order.value(item.width).as<u64>() => value(order.Tone.fault.raw())
+    const size = item.total.as<usize>()
+    let out = List.filled(size, blank)
+    const tone = stack.spill(item, ring, disk, &var out)
+    early tone != order.Tone.pass.raw() => value(tone)
+    Value { tone: order.Tone.pass.raw(), size, data: out }
+}
+
+Seat : Self {
+    fn finish(self: &Self, key: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> Value {
+        const seat = self.index
+        const checked = ring.trusted(seat) || leaf.check(ring.body(seat)) == order.Tone.pass.raw()
+        early !checked => drop(seat, order.Tone.fault.raw(), ring)
+        ring.trust(seat)
+        const seek = leaf.find(ring.body(seat), key)
+        early seek.found == 0 => drop(seat, order.Tone.miss.raw(), ring)
+        const spot = leaf.Spot { index: seek.index.as<usize>() }
+        const mode = spot.mode(ring.body(seat))
+        const total = spot.total(ring.body(seat))
+        early mode > 1 => drop(seat, order.Tone.fault.raw(), ring)
+        early mode == 0 => self.inline(seek.index.as<usize>(), total, ring)
+        const head = spot.head(ring.body(seat))
+        early ring.drop(seat) != slot.Status.none => value(order.Tone.lost.raw())
+        overflow(stack.Chain { head, total, width: self.width }, ring, disk)
+    }
+    fn inline(self: &Self, index: usize, total: u64, ring: &var pool.Pool) -> Value {
+        const seat = self.index
+        const raw = leaf.Spot { index }.view(ring.body(seat))
+        early raw.len().as<u64>() != total => drop(seat, order.Tone.fault.raw(), ring)
+        let out = List.filled(raw.len(), blank)
+        (&var out).copy(raw)
+        early ring.drop(seat) != slot.Status.none => value(order.Tone.lost.raw())
+        Value { tone: order.Tone.pass.raw(), size: raw.len(), data: out }
+    }
 }
 
 pub fn hold(root: u64, age: u64, width: usize, clock: &var epoch.Epoch) -> Option<Snapshot> {
@@ -85,18 +139,30 @@ Snapshot : Self {
         early self.state != live => value(order.Tone.deny.raw())
         early key.len() > order.key(self.width) => value(order.Tone.deny.raw())
         early self.root == meta.none => value(order.Tone.miss.raw())
-        switch stack.open(self.root, self.width) {
-            Option.none => value(order.Tone.fault.raw())
-            Option.some(item) => {
-                let walk = item
-                const tone = stack.find(&var walk, key, ring, disk)
-                early tone != order.Tone.pass.raw() => value(tone)
-                early walk.path[stack.Lane.found.raw()] == 0 => value(order.Tone.miss.raw())
-                const got = walk.value(ring, disk)
-                early got != order.Tone.pass.raw() => value(got)
-                const size = walk.path[stack.Lane.size.raw()].as<usize>()
-                Value { tone: order.Tone.pass.raw(), size, data: walk.data }
-            }
+        const cap = order.cap(self.width)
+        early cap == 0 => value(order.Tone.fault.raw())
+        let current = self.root
+        let depth: usize = 0
+        loop {
+            early depth > order.Desk.hop.raw() => break
+            early current < meta.slots || current == meta.none => break
+            const got = ring.grab(disk, current)
+            early got.status != slot.Status.none => fault(got.status)
+            const seat = got.index
+            const head = ring.info(seat)
+            early head.page != current || head.used != cap => drop(seat, order.Tone.fault.raw(), ring)
+            const role = page.code(head.role).as<u64>()
+            early role == frame.leaf() => Seat { index: seat, width: self.width }.finish(key, ring, disk)
+            early role != frame.branch() => drop(seat, order.Tone.fault.raw(), ring)
+            const checked = ring.trusted(seat) || branch.check(ring.body(seat)) == order.Tone.pass.raw()
+            early !checked => drop(seat, order.Tone.fault.raw(), ring)
+            ring.trust(seat)
+            const pick = branch.find(ring.body(seat), key)
+            const child = branch.Spot { index: pick.as<usize>() }.child(ring.body(seat))
+            early ring.drop(seat) != slot.Status.none => value(order.Tone.lost.raw())
+            current = child
+            depth += 1
         }
+        value(order.Tone.fault.raw())
     }
 }

@@ -1,4 +1,4 @@
-import keel.{place, pool, seal}
+import keel.{page, place, pool, seal, slot}
 import keel.root.meta
 import keel.tree.{branch, frame, leaf, order}
 
@@ -18,12 +18,22 @@ pub enum Lane: usize {
     side = 7
     state = 8
     strict = 9
+    offset = 10
+    prefix = 11
     pages = 16
     slots = 48
     counts = 80
 }
 
 Lane : Copy {}
+
+pub struct Chain {
+    pub head: u64
+    pub total: u64
+    pub width: usize
+}
+
+Chain : Copy {}
 
 pub struct Walk {
     pub body: List<u8>
@@ -34,33 +44,60 @@ pub struct Walk {
     pub root: u64
 }
 
-fn shift(side: u64, slot: u64) -> u64 {
-    early side == 1 => slot - 1
-    slot + 1
+fn status(code: slot.Status) -> u64 {
+    pick(code == slot.Status.corrupt || code == slot.Status.stray, order.Tone.fault.raw(), order.Tone.lost.raw())
 }
 
-fn fetch(key: u64, ring: &var pool.Pool, disk: &var place.Place, into: &var [u8]) -> frame.View {
-    const view = frame.load(ring, disk, key, into)
-    early view.tone != order.Tone.pass.raw() => view
-    early view.used == into.len().as<u64>() => view
-    frame.View { used: 0, role: 0, epoch: 0, tone: order.Tone.fault.raw() }
+fn release(seat: usize, tone: u64, ring: &var pool.Pool) -> u64 {
+    pick(ring.drop(seat) != slot.Status.none, order.Tone.lost.raw(), tone)
+}
+
+fn verify(seat: usize, ring: &var pool.Pool) -> u64 {
+    const checked = ring.trusted(seat) || branch.check(ring.body(seat)) == order.Tone.pass.raw()
+    early !checked => release(seat, order.Tone.fault.raw(), ring)
+    ring.trust(seat)
+    order.Tone.pass.raw()
+}
+
+pub fn spill(item: Chain, ring: &var pool.Pool, disk: &var place.Place, into: &var [u8]) -> u64 {
+    const room = order.room(item.width)
+    early room == 0 || item.total == 0 || item.total > order.value(item.width).as<u64>() => order.Tone.fault.raw()
+    early item.total.as<usize>() > into.len() => order.Tone.fault.raw()
+    let current = item.head
+    early current < meta.slots || current == meta.none => order.Tone.fault.raw()
+    let left = item.total
+    let hop: usize = 0
+    loop {
+        early current == meta.none => break
+        early hop >= order.Desk.hop.raw() || current < meta.slots => order.Tone.fault.raw()
+        const got = ring.grab(disk, current)
+        early got.status != slot.Status.none => status(got.status)
+        const seat = got.index
+        const head = ring.info(seat)
+        early head.page != current || page.code(head.role).as<u64>() != frame.spill() || head.used < 16 => release(seat, order.Tone.fault.raw(), ring)
+        const raw = ring.body(seat)
+        const size = seal.read(raw, 8, 4)
+        const wide = size == 0 || size > room.as<u64>() || size + 16 != head.used.as<u64>()
+        early wide || size > left || seal.read(raw, 12, 4) != 0 => release(seat, order.Tone.fault.raw(), ring)
+        const from = (item.total - left).as<usize>()
+        const take = size.as<usize>()
+        (&var into[from..from + take]).copy(&raw[16..16 + take])
+        left = left - size
+        current = seal.read(raw, 0, 8)
+        early ring.drop(seat) != slot.Status.none => order.Tone.lost.raw()
+        hop += 1
+    }
+    early current != meta.none || left != 0 => order.Tone.fault.raw()
+    order.Tone.pass.raw()
 }
 
 pub fn open(root: u64, width: usize) -> Option<Walk> {
     const cap = order.cap(width)
-    early cap == 0 => Option.none
-    early root != meta.none && root < meta.slots => Option.none
+    early cap == 0 || (root != meta.none && root < meta.slots) => Option.none
     let path = List.filled(slots, zero)
     path[Lane.width.raw()] = width.as<u64>()
     path[Lane.leaf.raw()] = meta.none
-    Option.some(Walk {
-        body: List.filled(cap, blank),
-        hold: List.filled(cap, blank),
-        key: List.filled(order.key(width), blank),
-        data: List.filled(order.value(width), blank),
-        path,
-        root,
-    })
+    Option.some(Walk { body: List.filled(cap, blank), hold: List.filled(0, blank), key: List.filled(order.key(width), blank), data: List.filled(order.value(width), blank), path, root })
 }
 
 pub fn find(walk: &var Walk, target: &[u8], ring: &var pool.Pool, disk: &var place.Place) -> u64 {
@@ -68,32 +105,30 @@ pub fn find(walk: &var Walk, target: &[u8], ring: &var pool.Pool, disk: &var pla
     walk.path[Lane.found.raw()] = 0
     early walk.root == meta.none => order.Tone.miss.raw()
     let current = walk.root
-    let tone = order.Tone.pass.raw()
+    let landed: usize = 0
     loop {
-        early tone != order.Tone.pass.raw() => break
-        early walk.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() => break
-        const view = fetch(current, ring, disk, &var walk.body)
-        tone = view.tone
-        early tone != order.Tone.pass.raw() => continue
-        early view.role == frame.leaf() => break
-        tone = order.pick(view.role != frame.branch(), order.Tone.fault.raw(), tone)
-        early tone != order.Tone.pass.raw() => continue
-        tone = branch.check(&walk.body)
-        early tone != order.Tone.pass.raw() => continue
-        const tally = order.count(&walk.body)
-        const pick = branch.find(&walk.body, target)
-        const child = branch.Spot { index: pick.as<usize>() }.child(&walk.body)
-        const bad = child < meta.slots || child == meta.none
-        const pushed = !bad && walk.push(current, pick, (tally + 1).as<u64>())
-        tone = order.pick(!pushed, order.Tone.fault.raw(), tone)
-        early tone != order.Tone.pass.raw() => continue
+        early walk.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() || current < meta.slots || current == meta.none => order.Tone.fault.raw()
+        const got = ring.grab(disk, current)
+        early got.status != slot.Status.none => status(got.status)
+        const seat = got.index
+        const head = ring.info(seat)
+        early head.page != current || head.used != walk.body.len() => release(seat, order.Tone.fault.raw(), ring)
+        const role = page.code(head.role).as<u64>()
+        landed = seat
+        early role == frame.leaf() => break
+        early role != frame.branch() => release(seat, order.Tone.fault.raw(), ring)
+        const tone = verify(seat, ring)
+        early tone != order.Tone.pass.raw() => tone
+        const tally = order.count(ring.body(seat))
+        const pick = branch.find(ring.body(seat), target)
+        const child = branch.Spot { index: pick.as<usize>() }.child(ring.body(seat))
+        early ring.drop(seat) != slot.Status.none => order.Tone.lost.raw()
+        early child < meta.slots || child == meta.none || !walk.push(current, pick, (tally + 1).as<u64>()) => order.Tone.fault.raw()
         current = child
     }
-    early tone != order.Tone.pass.raw() => tone
-    early walk.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() => order.Tone.fault.raw()
-    early leaf.check(&walk.body) != order.Tone.pass.raw() => order.Tone.fault.raw()
+    const done = walk.land(current, landed, ring)
+    early done != order.Tone.pass.raw() => done
     const seek = leaf.find(&walk.body, target)
-    walk.path[Lane.leaf.raw()] = current
     walk.path[Lane.index.raw()] = seek.index
     walk.path[Lane.found.raw()] = seek.found
     order.Tone.pass.raw()
@@ -104,11 +139,31 @@ Walk : Self {
         self.path[Lane.depth.raw()] = 0
         self.path[Lane.leaf.raw()] = meta.none
         self.path[Lane.index.raw()] = 0
+        self.path[Lane.offset.raw()] = 0
     }
     pub fn reset(self: &var Self) {
         self.clear()
         self.path[Lane.head.raw()] = 0
         self.path[Lane.size.raw()] = 0
+    }
+    pub fn slice(self: &Self) -> &[u8] {
+        const size = self.path[Lane.size.raw()].as<usize>()
+        const off = self.path[Lane.offset.raw()].as<usize>()
+        early off > 0 => &self.body[off..off + size]
+        &self.data[..size]
+    }
+    fn land(self: &var Self, current: u64, seat: usize, ring: &var pool.Pool) -> u64 {
+        const checked = ring.trusted(seat) || leaf.check(ring.body(seat)) == order.Tone.pass.raw()
+        early !checked => release(seat, order.Tone.fault.raw(), ring)
+        ring.trust(seat)
+        (&var self.body).copy(ring.body(seat))
+        early ring.drop(seat) != slot.Status.none => order.Tone.lost.raw()
+        const prefix = order.prefix(&self.body)
+        early prefix > self.key.len() => order.Tone.fault.raw()
+        leaf.paste(&var self.key, &self.body[8..], prefix)
+        self.path[Lane.prefix.raw()] = prefix.as<u64>()
+        self.path[Lane.leaf.raw()] = current
+        order.Tone.pass.raw()
     }
     fn push(self: &var Self, key: u64, slot: u64, count: u64) -> bool {
         const at = self.path[Lane.depth.raw()].as<usize>()
@@ -121,34 +176,32 @@ Walk : Self {
     }
     fn dive(self: &var Self, start: u64, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         let current = start
-        let tone = order.Tone.pass.raw()
         const side = self.path[Lane.side.raw()]
+        let landed: usize = 0
         loop {
-            early tone != order.Tone.pass.raw() => break
-            early self.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() => break
-            const view = fetch(current, ring, disk, &var self.body)
-            tone = view.tone
-            early tone != order.Tone.pass.raw() => continue
-            early view.role == frame.leaf() => break
-            tone = order.pick(view.role != frame.branch(), order.Tone.fault.raw(), tone)
-            early tone != order.Tone.pass.raw() => continue
-            tone = branch.check(&self.body)
-            early tone != order.Tone.pass.raw() => continue
-            const tally = order.count(&self.body)
+            early self.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() || current < meta.slots || current == meta.none => order.Tone.fault.raw()
+            const got = ring.grab(disk, current)
+            early got.status != slot.Status.none => status(got.status)
+            const seat = got.index
+            const head = ring.info(seat)
+            early head.page != current || head.used != self.body.len() => release(seat, order.Tone.fault.raw(), ring)
+            const role = page.code(head.role).as<u64>()
+            landed = seat
+            early role == frame.leaf() => break
+            early role != frame.branch() => release(seat, order.Tone.fault.raw(), ring)
+            const tone = verify(seat, ring)
+            early tone != order.Tone.pass.raw() => tone
+            const tally = order.count(ring.body(seat))
             const pick = frame.choose(side == 1, tally, 0)
-            const child = branch.Spot { index: pick }.child(&self.body)
-            const bad = child < meta.slots || child == meta.none
-            const pushed = !bad && self.push(current, pick.as<u64>(), (tally + 1).as<u64>())
-            tone = order.pick(!pushed, order.Tone.fault.raw(), tone)
-            early tone != order.Tone.pass.raw() => continue
+            const child = branch.Spot { index: pick }.child(ring.body(seat))
+            early ring.drop(seat) != slot.Status.none => order.Tone.lost.raw()
+            early child < meta.slots || child == meta.none || !self.push(current, pick.as<u64>(), (tally + 1).as<u64>()) => order.Tone.fault.raw()
             current = child
         }
-        early tone != order.Tone.pass.raw() => tone
-        early self.path[Lane.depth.raw()] > order.Desk.hop.raw().as<u64>() => order.Tone.fault.raw()
-        early leaf.check(&self.body) != order.Tone.pass.raw() => order.Tone.fault.raw()
+        const done = self.land(current, landed, ring)
+        early done != order.Tone.pass.raw() => done
         const tally = order.count(&self.body)
         early tally == 0 => order.Tone.fault.raw()
-        self.path[Lane.leaf.raw()] = current
         self.path[Lane.index.raw()] = frame.choose(side == 1, tally - 1, 0).as<u64>()
         order.Tone.pass.raw()
     }
@@ -162,55 +215,49 @@ Walk : Self {
     }
     fn turn(self: &var Self, level: usize, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
         const parent = self.path[Lane.pages.raw() + level]
-        const view = fetch(parent, ring, disk, &var self.hold)
-        early view.tone != order.Tone.pass.raw() => view.tone
-        early view.role != frame.branch() => order.Tone.fault.raw()
-        early branch.check(&self.hold) != order.Tone.pass.raw() => order.Tone.fault.raw()
-        const count = (order.count(&self.hold) + 1).as<u64>()
-        early count != self.path[Lane.counts.raw() + level] => order.Tone.fault.raw()
-        const slot = shift(self.path[Lane.side.raw()], self.path[Lane.slots.raw() + level])
-        const child = branch.Spot { index: slot.as<usize>() }.child(&self.hold)
+        early parent < meta.slots || parent == meta.none => order.Tone.fault.raw()
+        const got = ring.grab(disk, parent)
+        early got.status != slot.Status.none => status(got.status)
+        const seat = got.index
+        const head = ring.info(seat)
+        early head.page != parent || head.used != self.body.len() || page.code(head.role).as<u64>() != frame.branch() => release(seat, order.Tone.fault.raw(), ring)
+        const tone = verify(seat, ring)
+        early tone != order.Tone.pass.raw() => tone
+        early (order.count(ring.body(seat)) + 1).as<u64>() != self.path[Lane.counts.raw() + level] => release(seat, order.Tone.fault.raw(), ring)
+        const side = self.path[Lane.side.raw()]
+        const index = pick(side == 1, self.path[Lane.slots.raw() + level] - 1, self.path[Lane.slots.raw() + level] + 1)
+        const child = branch.Spot { index: index.as<usize>() }.child(ring.body(seat))
+        early ring.drop(seat) != slot.Status.none => order.Tone.lost.raw()
         early child < meta.slots || child == meta.none => order.Tone.fault.raw()
-        self.path[Lane.slots.raw() + level] = slot
+        self.path[Lane.slots.raw() + level] = index
         self.path[Lane.depth.raw()] = (level + 1).as<u64>()
         self.dive(child, ring, disk)
     }
     pub fn rise(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
-        const depth = self.path[Lane.depth.raw()].as<usize>()
-        let found = depth
-        let level = depth
+        let level = self.path[Lane.depth.raw()].as<usize>()
         loop {
             early level == 0 => break
             level -= 1
-            const slot = self.path[Lane.slots.raw() + level]
-            const count = self.path[Lane.counts.raw() + level]
-            early slot + 1 >= count => continue
-            found = level
-            break
+            early self.path[Lane.slots.raw() + level] + 1 >= self.path[Lane.counts.raw() + level] => continue
+            self.path[Lane.side.raw()] = 0
+            early true => self.turn(level, ring, disk)
         }
-        early found == depth => order.Tone.miss.raw()
-        self.path[Lane.side.raw()] = 0
-        self.turn(found, ring, disk)
+        order.Tone.miss.raw()
     }
     pub fn fall(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
-        const depth = self.path[Lane.depth.raw()].as<usize>()
-        let found = depth
-        let level = depth
+        let level = self.path[Lane.depth.raw()].as<usize>()
         loop {
             early level == 0 => break
             level -= 1
             early self.path[Lane.slots.raw() + level] == 0 => continue
-            found = level
-            break
+            self.path[Lane.side.raw()] = 1
+            early true => self.turn(level, ring, disk)
         }
-        early found == depth => order.Tone.miss.raw()
-        self.path[Lane.side.raw()] = 1
-        self.turn(found, ring, disk)
+        order.Tone.miss.raw()
     }
     pub fn next(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
-        const tally = order.count(&self.body).as<u64>()
         const index = self.path[Lane.index.raw()]
-        early index + 1 >= tally => self.rise(ring, disk)
+        early index + 1 >= order.count(&self.body).as<u64>() => self.rise(ring, disk)
         self.path[Lane.index.raw()] = index + 1
         order.Tone.pass.raw()
     }
@@ -222,49 +269,25 @@ Walk : Self {
     }
     pub fn quote(self: &var Self) -> u64 {
         const spot = leaf.Spot { index: self.path[Lane.index.raw()].as<usize>() }
-        const size = spot.length(&self.body)
+        const prefix = self.path[Lane.prefix.raw()].as<usize>()
+        const tail = spot.tail(&self.body)
+        const size = prefix + tail.len()
         early size > self.key.len() => order.Tone.fault.raw()
-        const got = spot.quote(&self.body, &var self.key)
-        early got != size => order.Tone.fault.raw()
+        leaf.paste(&var self.key[prefix..], tail, tail.len())
         self.path[Lane.head.raw()] = size.as<u64>()
         order.Tone.pass.raw()
     }
-    fn spill(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
-        const spot = leaf.Spot { index: self.path[Lane.index.raw()].as<usize>() }
-        const total = spot.total(&self.body)
-        const width = self.path[Lane.width.raw()].as<usize>()
-        const room = order.room(width)
-        early room == 0 || total == 0 || total > order.value(width).as<u64>() => order.Tone.fault.raw()
-        let current = spot.head(&self.body)
-        early current < meta.slots || current == meta.none => order.Tone.fault.raw()
-        let left = total
-        let hop: usize = 0
-        let tone = order.Tone.pass.raw()
-        loop {
-            early tone != order.Tone.pass.raw() || current == meta.none => break
-            tone = order.pick(hop >= order.Desk.hop.raw() || current < meta.slots, order.Tone.fault.raw(), tone)
-            early tone != order.Tone.pass.raw() => continue
-            const view = frame.load(ring, disk, current, &var self.hold)
-            tone = order.pick(view.tone != order.Tone.pass.raw(), view.tone, tone)
-            early tone != order.Tone.pass.raw() => continue
-            tone = order.pick(view.role != frame.spill() || view.used < 16, order.Tone.fault.raw(), tone)
-            early tone != order.Tone.pass.raw() => continue
-            const size = seal.read(&self.hold, 8, 4)
-            const pad = seal.read(&self.hold, 12, 4)
-            const wide = size == 0 || size > room.as<u64>() || size + 16 != view.used
-            const bad = size > left || pad != 0
-            tone = order.pick(wide || bad, order.Tone.fault.raw(), tone)
-            early tone != order.Tone.pass.raw() => continue
-            const from = (total - left).as<usize>()
-            const take = size.as<usize>()
-            (&var self.data[from..from + take]).copy(&self.hold[16..16 + take])
-            left = left - size
-            current = seal.read(&self.hold, 0, 8)
-            hop += 1
-        }
-        early tone != order.Tone.pass.raw() => tone
-        early current != meta.none || left != 0 => order.Tone.fault.raw()
+    fn inline(self: &var Self, off: usize, total: u64) -> u64 {
+        early off + total.as<usize>() > self.body.len() => order.Tone.fault.raw()
+        self.path[Lane.offset.raw()] = off.as<u64>()
         self.path[Lane.size.raw()] = total
+        order.Tone.pass.raw()
+    }
+    fn load(self: &var Self, item: Chain, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
+        const tone = spill(item, ring, disk, &var self.data)
+        early tone != order.Tone.pass.raw() => tone
+        self.path[Lane.offset.raw()] = 0
+        self.path[Lane.size.raw()] = item.total
         order.Tone.pass.raw()
     }
     pub fn value(self: &var Self, ring: &var pool.Pool, disk: &var place.Place) -> u64 {
@@ -272,10 +295,9 @@ Walk : Self {
         const mode = spot.mode(&self.body)
         const total = spot.total(&self.body)
         early mode > 1 => order.Tone.fault.raw()
-        early mode == 1 => self.spill(ring, disk)
-        const got = spot.pour(&self.body, &var self.data)
-        early got.as<u64>() != total => order.Tone.fault.raw()
-        self.path[Lane.size.raw()] = got.as<u64>()
-        order.Tone.pass.raw()
+        early mode == 0 => self.inline(spot.offset(&self.body), total)
+        const width = self.path[Lane.width.raw()].as<usize>()
+        early total == 0 || total > order.value(width).as<u64>() => order.Tone.fault.raw()
+        self.load(Chain { head: spot.head(&self.body), total, width }, ring, disk)
     }
 }

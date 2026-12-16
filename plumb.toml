@@ -38,3 +38,6 @@ lemmas = ["keel"]
 [release.specs]
 source = "https://specs.keel.perish.uk"
 version = "v0.1.0"
+
+[release.specs.issues]
+252 = "783f54c871296ea5d895f529312eaed6b2536ea9ff4c225236b223438d440657"

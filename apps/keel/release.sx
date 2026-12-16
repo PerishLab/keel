@@ -111,7 +111,7 @@ fn marker(raw: &[u8]) -> Option<List<u8>> {
 
 fn show(raw: &[u8], line: &var write.Line) {
     early raw.len() > 0 => line.raw(raw)
-    line.text("v0.34.0")
+    line.text("v0.35.0")
 }
 
 fn specs(machine: bool, line: &var write.Line) {

@@ -2,13 +2,6 @@ import keel.{page, place, shape, slot}
 
 const blank: u8 = 0
 
-struct Pick {
-    index: usize
-    status: slot.Status
-}
-
-Pick : Copy {}
-
 pub struct Pool {
     pub form: shape.Shape
     deck: slot.Deck
@@ -41,9 +34,9 @@ Pool : Self {
     fn inside(self: &Self, key: u64) -> bool {
         key < (self.form.span / self.form.page).as<u64>()
     }
-    fn revert(self: &var Self, prior: usize, status: slot.Status) -> Pick {
+    fn revert(self: &var Self, prior: usize, status: slot.Status) -> slot.Grab {
         self.deck.hand = prior
-        Pick { index: 0, status }
+        slot.Grab { index: 0, status }
     }
     fn store(self: &var Self, disk: &var place.Place, index: usize) -> slot.Status {
         const span = self.form.page
@@ -58,36 +51,36 @@ Pool : Self {
         self.tally.writes += 1
         slot.Status.none
     }
-    fn evict(self: &var Self, disk: &var place.Place) -> Pick {
+    fn evict(self: &var Self, disk: &var place.Place) -> slot.Grab {
         const prior = self.deck.hand
         switch self.deck.clock() {
-            Option.none => Pick { index: 0, status: slot.Status.full }
+            Option.none => slot.Grab { index: 0, status: slot.Status.full }
             Option.some(index) => {
-                early self.deck.table.state[index] != slot.dirty => Pick { index, status: slot.Status.none }
+                early self.deck.table.state[index] != slot.dirty => slot.Grab { index, status: slot.Status.none }
                 const code = self.store(disk, index)
                 early code != slot.Status.none => self.revert(prior, code)
                 self.deck.wash(index)
-                Pick { index, status: slot.Status.none }
+                slot.Grab { index, status: slot.Status.none }
             }
         }
     }
-    fn pick(self: &var Self, disk: &var place.Place) -> Pick {
+    fn pick(self: &var Self, disk: &var place.Place) -> slot.Grab {
         switch self.deck.spare() {
-            Option.some(index) => Pick { index, status: slot.Status.none }
+            Option.some(index) => slot.Grab { index, status: slot.Status.none }
             Option.none => self.evict(disk)
         }
     }
-    pub fn fetch(self: &var Self, disk: &var place.Place, key: u64) -> slot.Status {
-        early !self.same(disk) || !self.inside(key) => slot.Status.bound
+    pub fn grab(self: &var Self, disk: &var place.Place, key: u64) -> slot.Grab {
+        early !self.same(disk) || !self.inside(key) => slot.Grab { index: 0, status: slot.Status.bound }
         switch self.deck.at(key) {
             Option.some(index) => {
                 self.deck.hold(index)
                 self.tally.hits += 1
-                slot.Status.none
+                slot.Grab { index, status: slot.Status.none }
             }
             Option.none => {
                 const chosen = self.pick(disk)
-                early chosen.status != slot.Status.none => chosen.status
+                early chosen.status != slot.Status.none => chosen
                 const spot = chosen.index
                 const span = self.form.page
                 const base = spot * span
@@ -96,16 +89,19 @@ Pool : Self {
                 self.deck.wipe(spot)
                 const offset = key.as<usize>() * span
                 const fault = disk.read(offset, &var self.arena[base..base + span])
-                early fault != shape.Fault.none => slot.lift(fault)
+                early fault != shape.Fault.none => slot.Grab { index: 0, status: slot.lift(fault) }
                 self.tally.reads += 1
                 let head = slot.zero(span)
                 const flaw = page.unpack(&self.arena[base..base + span], key, &var head)
-                early flaw != page.Flaw.none => slot.fail(flaw)
+                early flaw != page.Flaw.none => slot.Grab { index: 0, status: slot.fail(flaw) }
                 self.deck.set(spot, head, slot.clean)
                 self.tally.misses += 1
-                slot.Status.none
+                slot.Grab { index: spot, status: slot.Status.none }
             }
         }
+    }
+    pub fn fetch(self: &var Self, disk: &var place.Place, key: u64) -> slot.Status {
+        self.grab(disk, key).status
     }
     pub fn create(self: &var Self, disk: &var place.Place, stamp: page.Stamp) -> slot.Status {
         early !self.same(disk) || !self.inside(stamp.page) => slot.Status.bound
@@ -148,6 +144,23 @@ Pool : Self {
             Option.some(index) => self.deck.drop(index)
         }
     }
+    pub fn drop(self: &var Self, index: usize) -> slot.Status {
+        self.deck.drop(index)
+    }
+    pub fn info(self: &Self, index: usize) -> page.Head {
+        self.deck.view(index, self.form.page)
+    }
+    pub fn body(self: &Self, index: usize) -> &[u8] {
+        const used = self.deck.table.used[index]
+        const base = index * self.form.page + page.header
+        &self.arena[base..base + used]
+    }
+    pub fn trusted(self: &Self, index: usize) -> bool {
+        self.deck.verify(index)
+    }
+    pub fn trust(self: &var Self, index: usize) {
+        self.deck.trust(index)
+    }
     pub fn head(self: &Self, key: u64) -> Option<page.Head> {
         switch self.deck.at(key) {
             Option.none => Option.none
@@ -159,9 +172,7 @@ Pool : Self {
             Option.none => &self.arena[..0]
             Option.some(index) => {
                 early self.deck.table.pin[index] == 0 => &self.arena[..0]
-                const used = self.deck.table.used[index]
-                const base = index * self.form.page + page.header
-                &self.arena[base..base + used]
+                self.body(index)
             }
         }
     }
@@ -172,8 +183,7 @@ Pool : Self {
                 early self.deck.table.pin[index] == 0 => slot.Status.idle
                 const used = self.deck.table.used[index]
                 early into.len() < used => slot.Status.bound
-                const base = index * self.form.page + page.header
-                (&var into[..used]).copy(&self.arena[base..base + used])
+                (&var into[..used]).copy(self.body(index))
                 slot.Status.none
             }
         }

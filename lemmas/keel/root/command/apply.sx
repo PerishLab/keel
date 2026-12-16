@@ -66,8 +66,7 @@ fn empty(item: &packet.Frame) -> Check {
 fn same(want: &[u8], walk: &stack.Walk, tone: u64) -> u8 {
     early tone == order.Tone.miss.raw() => reply.Status.conflict.raw()
     early tone != order.Tone.pass.raw() => reply.map(tone)
-    const size = walk.path[stack.Lane.size.raw()].as<usize>()
-    early order.rank(&walk.data[..size], want) == 0 => reply.Status.applied.raw()
+    early order.rank(walk.slice(), want) == 0 => reply.Status.applied.raw()
     reply.Status.conflict.raw()
 }
 

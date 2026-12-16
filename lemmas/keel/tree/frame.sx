@@ -116,27 +116,18 @@ pub fn put(stamp: page.Stamp, data: &[u8], disk: &var place.Place, ring: &var po
 
 pub fn load(ring: &var pool.Pool, disk: &var place.Place, key: u64, into: &var [u8]) -> View {
     early key < meta.slots || key == meta.none => fail(order.Tone.fault.raw())
-    const status = ring.fetch(disk, key)
-    early status == slot.Status.corrupt || status == slot.Status.stray => fail(order.Tone.fault.raw())
-    early status != slot.Status.none => fail(order.Tone.lost.raw())
-    const head = ring.head(key)
-    const missing = switch head {
-        Option.none => true
-        Option.some(item) => item.page != key || item.used > into.len()
-    }
-    early missing => release(key, order.Tone.fault.raw(), ring)
-    const item = switch head {
-        Option.none => slot.zero(into.len())
-        Option.some(found) => found
-    }
-    const read = ring.read(key, &var into[..item.used])
-    const drop = ring.unpin(key)
-    early read != slot.Status.none || drop != slot.Status.none => fail(order.Tone.lost.raw())
+    const got = ring.grab(disk, key)
+    early got.status == slot.Status.corrupt || got.status == slot.Status.stray => fail(order.Tone.fault.raw())
+    early got.status != slot.Status.none => fail(order.Tone.lost.raw())
+    const item = ring.info(got.index)
+    early item.page != key || item.used > into.len() => release(got.index, order.Tone.fault.raw(), ring)
+    (&var into[..item.used]).copy(ring.body(got.index))
+    early ring.drop(got.index) != slot.Status.none => fail(order.Tone.lost.raw())
     View { used: item.used.as<u64>(), role: page.code(item.role).as<u64>(), epoch: item.epoch, tone: order.Tone.pass.raw() }
 }
 
-fn release(key: u64, tone: u64, ring: &var pool.Pool) -> View {
-    const drop = ring.unpin(key)
+fn release(index: usize, tone: u64, ring: &var pool.Pool) -> View {
+    const drop = ring.drop(index)
     early drop != slot.Status.none => fail(order.Tone.lost.raw())
     fail(tone)
 }

@@ -37,9 +37,7 @@ fn pay(kind: u64, size: usize) -> usize {
 }
 
 pub fn wipe(into: &var [u8]) {
-    for index in 0..into.len() {
-        into[index] = 0
-    }
+    seal.zero(into)
 }
 
 pub fn paste(into: &var [u8], from: &[u8], length: usize) {
@@ -61,6 +59,21 @@ Spot : Self {
         const off = self.at(body)
         const suffix = seal.read(body, off, 2).as<usize>()
         seal.read(body, off + 8 + suffix, 8)
+    }
+    pub fn tail(self: &Self, body: &[u8]) -> &[u8] {
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        &body[off + 8..off + 8 + suffix]
+    }
+    pub fn offset(self: &Self, body: &[u8]) -> usize {
+        const off = self.at(body)
+        off + 8 + seal.read(body, off, 2).as<usize>()
+    }
+    pub fn view(self: &Self, body: &[u8]) -> &[u8] {
+        const off = self.at(body)
+        const suffix = seal.read(body, off, 2).as<usize>()
+        const size = seal.read(body, off + 4, 4).as<usize>()
+        &body[off + 8 + suffix..off + 8 + suffix + size]
     }
     pub fn span(self: &Self, body: &[u8]) -> usize {
         const off = self.at(body)
@@ -102,16 +115,6 @@ Spot : Self {
         seal.write(into, at, self.head(body), 8)
         8
     }
-    fn relate(self: &Self, body: &[u8], key: &[u8]) -> i64 {
-        const prefix = order.prefix(body)
-        const cut = order.least(key.len(), prefix)
-        const head = order.rank(&key[..cut], &body[8..8 + cut])
-        early head != 0 => head
-        early key.len() < prefix => -1
-        const off = self.at(body)
-        const suffix = seal.read(body, off, 2).as<usize>()
-        order.rank(&key[prefix..], &body[off + 8..off + 8 + suffix])
-    }
     fn slot(self: &Self, body: &[u8], base: usize, end: usize) -> u64 {
         const off = self.at(body)
         early off != base || off + 8 > end => order.Tone.fault.raw()
@@ -139,29 +142,10 @@ Spot : Self {
 }
 
 Mark : Self {
-    fn sign(self: &Self, body: &[u8], index: usize) -> i64 {
+    fn rank(self: &Self, body: &[u8]) -> i64 {
         const left = Spot { index: self.left }
         const right = Spot { index: self.right }
-        const ahead = left.length(body)
-        const after = right.length(body)
-        early index >= ahead && index >= after => 0
-        early index >= ahead => -1
-        early index >= after => 1
-        const low = left.glyph(body, index)
-        const high = right.glyph(body, index)
-        early low < high => -1
-        early low > high => 1
-        2
-    }
-    fn rank(self: &Self, body: &[u8]) -> i64 {
-        let index: usize = 0
-        let sign: i64 = 2
-        loop {
-            early sign != 2 => break
-            sign = self.sign(body, index)
-            index += 1
-        }
-        sign
+        order.rank(left.tail(body), right.tail(body))
     }
 }
 
@@ -172,14 +156,23 @@ fn nudge(from: usize, till: usize, mid: usize, sign: i64) -> Step {
 }
 
 pub fn find(body: &[u8], key: &[u8]) -> Seek {
+    const tally = order.count(body)
+    early tally == 0 => Seek { index: 0, found: 0 }
+    const prefix = order.prefix(body)
+    const cut = order.least(key.len(), prefix)
+    const head = order.rank(&key[..cut], &body[8..8 + cut])
+    early head < 0 => Seek { index: 0, found: 0 }
+    early head > 0 => Seek { index: tally.as<u64>(), found: 0 }
+    early key.len() < prefix => Seek { index: 0, found: 0 }
+    const rest = &key[prefix..]
     let from: usize = 0
-    let till = order.count(body)
+    let till = tally
     let found: u64 = 0
     let answer: usize = 0
     loop {
         early found == 1 || from >= till => break
-        const mid = (from + till) / 2
-        const sign = Spot { index: mid }.relate(body, key)
+        const mid = (from + till) >> 1
+        const sign = order.rank(rest, Spot { index: mid }.tail(body))
         const step = nudge(from, till, mid, sign)
         from = step.from
         till = step.till
@@ -193,19 +186,10 @@ pub fn find(body: &[u8], key: &[u8]) -> Seek {
 fn shared(body: &[u8]) -> usize {
     const tally = order.count(body)
     early tally == 0 => 0
-    const last = tally - 1
+    const prefix = order.prefix(body)
     const head = Spot { index: 0 }
-    const tail = Spot { index: last }
-    const limit = order.least(head.length(body), tail.length(body))
-    let index: usize = 0
-    loop {
-        early index >= limit => break
-        const left = head.glyph(body, index)
-        const right = tail.glyph(body, index)
-        early left != right => break
-        index += 1
-    }
-    index
+    const tail = Spot { index: tally - 1 }
+    prefix + order.span(head.tail(body), tail.tail(body))
 }
 
 pub fn check(body: &[u8]) -> u64 {

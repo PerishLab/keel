@@ -185,13 +185,17 @@ pub fn pull(device: &file.Device) -> Option<place.Place> {
     Option.some(disk)
 }
 
+fn shut(lease: fs.Lock, data: file.Device, log: file.Device) -> bool {
+    const first = data.close()
+    const second = log.close()
+    switch fs.release(lease) {
+        Result.err(error) => false
+        Result.ok(done) => first == file.Status.none && second == file.Status.none && done == 0
+    }
+}
+
 Store : Self {
     pub fn close(self: Self) -> bool {
-        const data = self.data.close()
-        const log = self.log.close()
-        switch fs.release(self.lease) {
-            Result.err(error) => false
-            Result.ok(done) => data == file.Status.none && log == file.Status.none && done == 0
-        }
+        shut(self.lease, self.data, self.log)
     }
 }

@@ -157,9 +157,7 @@ pub fn wrap(stamp: Stamp, used: usize, into: &var [u8]) -> Flaw {
     seal.write(into, Spot.lsn.raw(), stamp.lsn, Width.wide.raw())
     seal.write(into, Spot.used.raw(), used.as<u64>(), Width.word.raw())
     seal.write(into, Spot.span.raw(), span.as<u64>(), Width.word.raw())
-    for index in end..edge {
-        into[index] = blank
-    }
+    seal.zero(&var into[end..edge])
     const sum = seal.digest(&into[..Spot.main.raw()], &into[header..edge])
     seal.write(into, Spot.main.raw(), sum.main, Width.wide.raw())
     seal.write(into, Spot.twin.raw(), sum.twin, Width.wide.raw())
