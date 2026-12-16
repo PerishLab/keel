@@ -2,9 +2,17 @@ import keel.{page, shape}
 
 const blank: u8 = 0
 const sweep: usize = 2
+const prime: u64 = 0x9e3779b97f4a7c15
 pub const empty: u8 = 0
 pub const clean: u8 = 1
 pub const dirty: u8 = 2
+
+enum Flag: u8 {
+    hot = 1
+    seen = 2
+}
+
+Flag : Copy {}
 
 pub enum Status {
     none
@@ -28,6 +36,13 @@ pub struct Mark {
 }
 
 Mark : Copy {}
+
+pub struct Grab {
+    pub index: usize
+    pub status: Status
+}
+
+Grab : Copy {}
 
 pub struct Tally {
     pub hits: usize
@@ -57,6 +72,20 @@ pub struct Deck {
     pub hand: usize
 }
 
+fn buckets(limit: usize) -> usize {
+    let size: usize = 4
+    loop {
+        early size >= limit * sweep => break
+        size = size << 1
+    }
+    size
+}
+
+fn hash(key: u64, mask: usize) -> usize {
+    const mixed = (key ^ (key >> 16)) * prime
+    ((mixed >> 32) ^ mixed).as<usize>() & mask
+}
+
 pub fn lift(fault: shape.Fault) -> Status {
     switch fault {
         shape.Fault.none => Status.none
@@ -80,14 +109,7 @@ pub fn fail(flaw: page.Flaw) -> Status {
 }
 
 pub fn zero(span: usize) -> page.Head {
-    page.Head {
-        role: page.Role.meta,
-        page: 0,
-        epoch: 0,
-        lsn: 0,
-        used: 0,
-        span,
-    }
+    page.Head { role: page.Role.meta, page: 0, epoch: 0, lsn: 0, used: 0, span }
 }
 
 pub fn kind(code: u16) -> page.Role {
@@ -98,19 +120,21 @@ pub fn kind(code: u16) -> page.Role {
 }
 
 pub fn deck(limit: usize) -> Deck {
+    const size = buckets(limit)
+    let pin = List.filled(limit + size, limit)
+    for index in 0..limit {
+        pin[index] = 0
+    }
     Deck {
         table: Table {
             state: List.filled(limit, empty),
-            pin: List.filled(limit, 0),
+            pin,
             warm: List.filled(limit, blank),
             role: List.filled(limit, 0),
             used: List.filled(limit, 0),
             page: List.filled(limit, 0),
         },
-        line: Line {
-            epoch: List.filled(limit, 0),
-            lsn: List.filled(limit, 0),
-        },
+        line: Line { epoch: List.filled(limit, 0), lsn: List.filled(limit, 0) },
         hand: 0,
     }
 }
@@ -119,25 +143,62 @@ Deck : Self {
     pub fn limit(self: &Self) -> usize {
         self.table.state.len()
     }
-    pub fn view(self: &Self, index: usize, span: usize) -> page.Head {
-        page.Head {
-            role: kind(self.table.role[index]),
-            page: self.table.page[index],
-            epoch: self.line.epoch[index],
-            lsn: self.line.lsn[index],
-            used: self.table.used[index],
-            span,
+    fn span(self: &Self) -> usize {
+        self.table.pin.len() - self.limit()
+    }
+    fn insert(self: &var Self, index: usize, key: u64) {
+        const cap = self.limit()
+        const total = self.span()
+        const mask = total - 1
+        let at = hash(key, mask)
+        for step in 0..total {
+            early self.table.pin[cap + at] == cap => break
+            at = (at + 1) & mask
         }
+        self.table.pin[cap + at] = index
+    }
+    fn shift(self: &var Self, start: usize) {
+        const cap = self.limit()
+        const mask = self.span() - 1
+        let hole = start
+        let next = (hole + 1) & mask
+        loop {
+            const item = self.table.pin[cap + next]
+            early item == cap => break
+            const home = hash(self.table.page[item], mask)
+            const move = ((hole - home) & mask) < ((next - home) & mask)
+            self.table.pin[cap + hole] = pick(move, item, self.table.pin[cap + hole])
+            hole = pick(move, next, hole)
+            next = (next + 1) & mask
+        }
+        self.table.pin[cap + hole] = cap
+    }
+    fn detach(self: &var Self, index: usize) {
+        early self.table.state[index] == empty
+        const cap = self.limit()
+        const total = self.span()
+        const mask = total - 1
+        let at = hash(self.table.page[index], mask)
+        let found = total
+        for step in 0..total {
+            const entry = self.table.pin[cap + at]
+            early entry == cap => break
+            const hit = entry == index
+            found = pick(hit, at, found)
+            early hit => break
+            at = (at + 1) & mask
+        }
+        early found == total
+        self.shift(found)
+    }
+    pub fn view(self: &Self, index: usize, span: usize) -> page.Head {
+        page.Head { role: kind(self.table.role[index]), page: self.table.page[index], epoch: self.line.epoch[index], lsn: self.line.lsn[index], used: self.table.used[index], span }
     }
     pub fn stamp(self: &Self, index: usize) -> page.Stamp {
-        page.Stamp {
-            role: kind(self.table.role[index]),
-            page: self.table.page[index],
-            epoch: self.line.epoch[index],
-            lsn: self.line.lsn[index],
-        }
+        page.Stamp { role: kind(self.table.role[index]), page: self.table.page[index], epoch: self.line.epoch[index], lsn: self.line.lsn[index] }
     }
     pub fn set(self: &var Self, index: usize, head: page.Head, state: u8) {
+        self.detach(index)
         self.table.role[index] = page.code(head.role)
         self.table.page[index] = head.page
         self.line.epoch[index] = head.epoch
@@ -145,9 +206,11 @@ Deck : Self {
         self.table.used[index] = head.used
         self.table.state[index] = state
         self.table.pin[index] = 1
-        self.table.warm[index] = 1
+        self.table.warm[index] = Flag.hot.raw()
+        self.insert(index, head.page)
     }
     pub fn wipe(self: &var Self, index: usize) {
+        self.detach(index)
         self.table.state[index] = empty
         self.table.pin[index] = 0
         self.table.warm[index] = blank
@@ -158,23 +221,23 @@ Deck : Self {
         self.line.lsn[index] = 0
     }
     pub fn at(self: &Self, key: u64) -> Option<usize> {
-        let found: Option<usize> = Option.none
-        for index in 0..self.limit() {
-            const live = self.table.state[index] != empty
-            early !live || self.table.page[index] != key => continue
-            found = Option.some(index)
-            break
+        const cap = self.limit()
+        const total = self.span()
+        const mask = total - 1
+        let at = hash(key, mask)
+        for step in 0..total {
+            const entry = self.table.pin[cap + at]
+            early entry == cap => Option.none
+            early self.table.page[entry] == key => Option.some(entry)
+            at = (at + 1) & mask
         }
-        found
+        Option.none
     }
     pub fn spare(self: &Self) -> Option<usize> {
-        let found: Option<usize> = Option.none
         for index in 0..self.limit() {
-            early self.table.state[index] != empty => continue
-            found = Option.some(index)
-            break
+            early self.table.state[index] == empty => Option.some(index)
         }
-        found
+        Option.none
     }
     pub fn clock(self: &var Self) -> Option<usize> {
         const size = self.limit()
@@ -183,9 +246,9 @@ Deck : Self {
         for step in 0..(size * sweep) {
             const index = (start + step) % size
             early self.table.pin[index] > 0 => continue
-            const hot = self.table.warm[index] != 0
-            self.table.warm[index] = 0
-            early hot => continue
+            const warm = (self.table.warm[index] & Flag.hot.raw()) != 0
+            self.table.warm[index] = self.table.warm[index] & Flag.seen.raw()
+            early warm => continue
             found = Option.some(index)
             self.hand = (index + 1) % size
             break
@@ -198,8 +261,7 @@ Deck : Self {
             early self.table.state[index] != dirty => continue
             const key = self.table.page[index]
             early strict && key <= floor => continue
-            const better = best == self.limit() || key < self.table.page[best]
-            early !better => continue
+            early best != self.limit() && key >= self.table.page[best] => continue
             best = index
         }
         best
@@ -207,22 +269,20 @@ Deck : Self {
     pub fn count(self: &Self) -> usize {
         let total: usize = 0
         for index in 0..self.limit() {
-            early self.table.state[index] == empty => continue
-            total += 1
+            total += pick(self.table.state[index] != empty, 1, 0)
         }
         total
     }
     pub fn pinned(self: &Self) -> usize {
         let total: usize = 0
         for index in 0..self.limit() {
-            early self.table.state[index] == empty => continue
-            total += self.table.pin[index]
+            total += pick(self.table.state[index] != empty, self.table.pin[index], 0)
         }
         total
     }
     pub fn hold(self: &var Self, index: usize) {
         self.table.pin[index] = self.table.pin[index] + 1
-        self.table.warm[index] = 1
+        self.table.warm[index] = self.table.warm[index] | Flag.hot.raw()
     }
     pub fn drop(self: &var Self, index: usize) -> Status {
         early self.table.pin[index] == 0 => Status.under
@@ -232,13 +292,19 @@ Deck : Self {
     pub fn save(self: &var Self, index: usize, used: usize) {
         self.table.used[index] = used
         self.table.state[index] = dirty
-        self.table.warm[index] = 1
+        self.table.warm[index] = Flag.hot.raw()
     }
     pub fn mark(self: &var Self, index: usize, next: Mark) {
         self.line.epoch[index] = next.epoch
         self.line.lsn[index] = next.lsn
         self.table.state[index] = dirty
-        self.table.warm[index] = 1
+        self.table.warm[index] = self.table.warm[index] | Flag.hot.raw()
+    }
+    pub fn verify(self: &Self, index: usize) -> bool {
+        (self.table.warm[index] & Flag.seen.raw()) != blank
+    }
+    pub fn trust(self: &var Self, index: usize) {
+        self.table.warm[index] = self.table.warm[index] | Flag.seen.raw()
     }
     pub fn wash(self: &var Self, index: usize) {
         self.table.state[index] = clean

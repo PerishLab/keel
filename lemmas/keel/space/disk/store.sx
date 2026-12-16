@@ -104,11 +104,6 @@ fn release(lease: fs.Lock, code: file.Status) -> Result<Store, file.Status> {
     Result.err(code)
 }
 
-fn unwind(lease: fs.Lock, data: file.Device, code: file.Status) -> Result<Store, file.Status> {
-    data.close()
-    release(lease, code)
-}
-
 fn abort(store: Store, code: file.Status) -> Result<Store, file.Status> {
     store.close()
     Result.err(code)
@@ -133,7 +128,10 @@ pub fn mount(folder: &[u8], spec: Spec) -> Result<Store, file.Status> {
     switch file.create(&front, spec.data) {
         Result.err(code) => release(lease, code)
         Result.ok(data) => switch file.create(&back, spec.log) {
-            Result.err(code) => unwind(lease, data, code)
+            Result.err(code) => {
+                data.close()
+                release(lease, code)
+            }
             Result.ok(log) => finish(folder, lease, data, log)
         }
     }
@@ -147,10 +145,26 @@ pub fn open(folder: &[u8], spec: Spec) -> Result<Store, file.Status> {
     switch file.open(&front, spec.data, fs.Access.write) {
         Result.err(code) => release(lease, code)
         Result.ok(data) => switch file.open(&back, spec.log, fs.Access.write) {
-            Result.err(code) => unwind(lease, data, code)
+            Result.err(code) => {
+                data.close()
+                release(lease, code)
+            }
             Result.ok(log) => Result.ok(Store { lock: lease, data, log })
         }
     }
+}
+
+fn shut(data: file.Device, log: file.Device, lock: fs.Lock) -> file.Status {
+    const one = data.close()
+    const two = log.close()
+    const three = switch fs.release(lock) {
+        Result.err(error) => file.lift(error)
+        Result.ok(done) => {
+            early done != 0 => file.Status.fault
+            file.Status.none
+        }
+    }
+    first(first(one, two), three)
 }
 
 Store : Self {
@@ -175,15 +189,6 @@ Store : Self {
         self.log.mirror(log)
     }
     pub fn close(self: Self) -> file.Status {
-        const one = self.data.close()
-        const two = self.log.close()
-        const three = switch fs.release(self.lock) {
-            Result.err(error) => file.lift(error)
-            Result.ok(done) => {
-                early done != 0 => file.Status.fault
-                file.Status.none
-            }
-        }
-        first(first(one, two), three)
+        shut(self.data, self.log, self.lock)
     }
 }

@@ -143,22 +143,34 @@ pub fn cell(span: usize, index: usize) -> usize {
     span - (index + 1) * 2
 }
 
-fn at(left: &[u8], right: &[u8], index: usize) -> i64 {
-    early index >= left.len() && index >= right.len() => 0
-    early index >= left.len() => -1
-    early index >= right.len() => 1
-    early left[index] < right[index] => -1
-    early left[index] > right[index] => 1
-    2
+fn sign(left: u8, right: u8) -> i64 {
+    early left < right => -1
+    1
+}
+
+pub fn span(left: &[u8], right: &[u8]) -> usize {
+    const limit = least(left.len(), right.len())
+    let at: usize = 0
+    loop {
+        early limit - at < 16 => break
+        const first = u8x16.load(left, at)
+        const second = u8x16.load(right, at)
+        const diff = first.equal(second).invert().mask()
+        early diff != 0 => at + diff.trailing().as<usize>()
+        at += 16
+    }
+    loop {
+        early at >= limit => break
+        early left[at] != right[at] => at
+        at += 1
+    }
+    limit
 }
 
 pub fn rank(left: &[u8], right: &[u8]) -> i64 {
-    let index: usize = 0
-    let sign: i64 = 2
-    loop {
-        early sign != 2 => break
-        sign = at(left, right, index)
-        index += 1
-    }
-    sign
+    const at = span(left, right)
+    early at < left.len() && at < right.len() => sign(left[at], right[at])
+    early left.len() < right.len() => -1
+    early left.len() > right.len() => 1
+    0
 }

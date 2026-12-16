@@ -45,7 +45,7 @@ Cursor : Self {
         &self.walk.key[self.lead.len()..size]
     }
     pub fn value(self: &Self) -> &[u8] {
-        &self.walk.data[..self.walk.path[stack.Lane.size.raw()].as<usize>()]
+        self.walk.slice()
     }
     pub fn depth(self: &Self) -> usize {
         self.walk.path[stack.Lane.depth.raw()].as<usize>()

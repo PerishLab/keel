@@ -191,25 +191,9 @@ Meta : Self {
 }
 
 pub fn peek(raw: &[u8], expect: u64, head: segment.Segment) -> Probe {
-    early raw.len() != head.width => probe(segment.Status.shape.raw(), false, false)
-    const tail = segment.tail(raw, head.sector)
-    early meta.blank(raw) => probe(segment.Status.empty.raw(), true, true)
     let item = slot.zero(head.width)
-    const flaw = page.unpack(raw, expect, &var item)
-    early flaw != page.Flaw.none => probe(segment.fail(flaw), false, tail)
-    early item.role != page.Role.log || item.used <= Size.prefix.raw() => probe(segment.Status.corrupt.raw(), false, tail)
-    const body = &raw[page.header..page.header + item.used]
-    const word = Unit.word.raw()
-    const wide = Unit.wide.raw()
-    early seal.read(body, Lane.magic.raw(), word) != chunk => probe(segment.Status.magic.raw(), false, tail)
-    early seal.read(body, Lane.segment.raw(), word) != head.epoch => probe(segment.Status.stray.raw(), false, tail)
-    const origin = seal.read(body, Lane.origin.raw(), word)
-    const part = seal.read(body, Lane.part.raw(), wide)
-    const total = seal.read(body, Lane.parts.raw(), wide)
-    early total == 0 || part >= total => probe(segment.Status.corrupt.raw(), false, tail)
-    early origin > expect || origin + part != expect => probe(segment.Status.stray.raw(), false, tail)
-    early total > head.stop() - origin => probe(segment.Status.bound.raw(), false, tail)
-    Probe { status: segment.Status.none.raw(), blank: false, tail, lsn: item.lsn, parts: total.as<u32>(), origin }
+    const pin = Anchor { expect, head }
+    (&pin).scan(raw, &var item)
 }
 
 struct Anchor {
@@ -220,6 +204,26 @@ struct Anchor {
 Anchor : Copy {}
 
 Anchor : Self {
+    fn scan(self: &Self, raw: &[u8], item: &var page.Head) -> Probe {
+        early raw.len() != self.head.width => probe(segment.Status.shape.raw(), false, false)
+        const tail = segment.tail(raw, self.head.sector)
+        early meta.blank(raw) => probe(segment.Status.empty.raw(), true, true)
+        const flaw = page.unpack(raw, self.expect, item)
+        early flaw != page.Flaw.none => probe(segment.fail(flaw), false, tail)
+        early item.role != page.Role.log || item.used <= Size.prefix.raw() => probe(segment.Status.corrupt.raw(), false, tail)
+        const body = &raw[page.header..page.header + item.used]
+        const word = Unit.word.raw()
+        const wide = Unit.wide.raw()
+        early seal.read(body, Lane.magic.raw(), word) != chunk => probe(segment.Status.magic.raw(), false, tail)
+        early seal.read(body, Lane.segment.raw(), word) != self.head.epoch => probe(segment.Status.stray.raw(), false, tail)
+        const origin = seal.read(body, Lane.origin.raw(), word)
+        const part = seal.read(body, Lane.part.raw(), wide)
+        const total = seal.read(body, Lane.parts.raw(), wide)
+        early total == 0 || part >= total => probe(segment.Status.corrupt.raw(), false, tail)
+        early origin > self.expect || origin + part != self.expect => probe(segment.Status.stray.raw(), false, tail)
+        early total > self.head.stop() - origin => probe(segment.Status.bound.raw(), false, tail)
+        Probe { status: segment.Status.none.raw(), blank: false, tail, lsn: item.lsn, parts: total.as<u32>(), origin }
+    }
     fn check(self: &Self, stream: &[u8], count: u32) -> Loaded {
         const word = Unit.word.raw()
         const front = Size.header.raw()
@@ -267,12 +271,12 @@ pub fn decode(raw: &[u8], expect: u64, head: segment.Segment) -> Loaded {
     for step in 0..count {
         const slice = &raw[step * width..(step + 1) * width]
         const key = expect + step.as<u64>()
-        const seen = peek(slice, key, head)
+        let item = slot.zero(width)
+        const mark = Anchor { expect: key, head }
+        const seen = (&mark).scan(slice, &var item)
         early seen.status == segment.Status.empty.raw() => fail(segment.Status.corrupt.raw(), seen.tail)
         early seen.status != segment.Status.none.raw() => fail(seen.status, seen.tail)
         early seen.origin != expect || seen.parts.as<usize>() != count => fail(segment.Status.stray.raw(), seen.tail)
-        let item = slot.zero(width)
-        early page.unpack(slice, key, &var item) != page.Flaw.none => fail(segment.Status.corrupt.raw(), seen.tail)
         const lead = Size.prefix.raw()
         const take = item.used - lead
         early step + 1 < count && take != cap => fail(segment.Status.corrupt.raw(), false)
